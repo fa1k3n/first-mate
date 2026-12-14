@@ -618,9 +618,12 @@ def host():
 
 def stopped_message(st, why):
     """What a message that it stopped says: why, the host, since when it ran, and the last lines of its log."""
-    started = st.get('started') or st.get('since')
+    since, started = st.get('since'), st.get('started')
+    ran = f"on since {when(since)}" if since else 'on since a time not known'
+    if since and started and started - since > 60:
+        ran += f", this run since {when(started)}"
     lines = log_tail()
-    return (f"{why} On {host()}, running since {when(started) if started else 'unknown'}."
+    return (f"{why} On {host()}, {ran}."
             + ('\nLast lines of its log:\n' + '\n'.join(lines) if lines else ''))
 
 
