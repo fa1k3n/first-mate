@@ -1,0 +1,70 @@
+#!/usr/bin/env python3
+"""A stand-in for tmux: its sessions and windows are a JSON file in $FAKE_TMUX_DIR, and each call is a line of
+calls.log there. It answers only what mate asks."""
+import json
+import os
+import sys
+
+D = os.environ['FAKE_TMUX_DIR']
+STATE = os.path.join(D, 'windows.json')
+
+
+def load():
+    try:
+        with open(STATE) as f:
+            return json.load(f)
+    except OSError:
+        return {}
+
+
+def save(s):
+    with open(STATE, 'w') as f:
+        json.dump(s, f)
+
+
+def opt(args, name):
+    return args[args.index(name) + 1] if name in args else None
+
+
+def main(a):
+    with open(os.path.join(D, 'calls.log'), 'a') as f:
+        f.write(json.dumps(a) + '\n')
+    s = load()
+    cmd = a[0] if a else ''
+    if cmd == 'has-session':
+        return 0 if opt(a, '-t') in s else 1
+    if cmd == 'new-session':
+        s[opt(a, '-s')] = [opt(a, '-n') or 'bash']
+        save(s)
+        return 0
+    if cmd == 'new-window':
+        t = opt(a, '-t').rstrip(':')
+        if t not in s:
+            print(f"can't find session: {t}", file=sys.stderr)
+            return 1
+        s[t].append(opt(a, '-n'))
+        save(s)
+        return 0
+    if cmd == 'list-windows':
+        t = opt(a, '-t')
+        if t not in s:
+            print(f"can't find session: {t}", file=sys.stderr)
+            return 1
+        print('\n'.join(s[t]))
+        return 0
+    if cmd in ('send-keys', 'kill-window', 'display-message'):
+        sess, _, win = opt(a, '-t').partition(':')
+        if win not in s.get(sess, []):
+            print(f"can't find window: {win}", file=sys.stderr)
+            return 1
+        if cmd == 'kill-window':
+            s[sess].remove(win)
+            save(s)
+        if cmd == 'display-message':
+            print('bash')
+        return 0
+    print(f'fake tmux: not known: {a}', file=sys.stderr)
+    return 1
+
+
+sys.exit(main(sys.argv[1:]))

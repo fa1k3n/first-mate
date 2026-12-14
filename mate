@@ -1,0 +1,911 @@
+#!/usr/bin/env python3
+"""First Mate: keeps one person's watch while they are away.
+
+An agent runs in the tmux window "mate" with the person's brief; beside it the watcher looks at the forge with gh every
+interval and types each change into that window as one line, "[mate] <what changed>". Where an ntfy topic is set, what
+waits for the person is also pushed to their phone. The topic is a secret: it is never printed.
+
+What a check reads, of each repository of the settings:
+- the open pull requests: draft or not, mergeable (CONFLICTING), the checks' state, an approval by the bot account;
+- the issues awaited: open or closed;
+- the issues opened since the start;
+- each comment of the bot whose first line starts "[decide]", and the comments after it by the owner's account alone:
+  a comment by any other account is never an answer.
+The first check says only what needs acting on; a later one says what changed since the one before. Where the window is
+not there, a check sends nothing and keeps what it saw before, so the change is sent once the window is back.
+
+Commands (exit status: 0 done, 1 refused or not holding, 2 used wrongly or not set up):
+  mate start [-d] [--every <minutes>] [--autonomy <level>] [<issue>...]
+  mate stop
+  mate status
+  mate check
+  mate notify <title> <message> <url>
+  mate watch            the watcher alone; mate start -d runs it
+
+Python 3.9 or later, standard library only.
+"""
+import calendar
+import fcntl
+import json
+import os
+import re
+import shlex
+import signal
+import subprocess
+import sys
+import time
+
+PREFIX = '[mate] '
+WINDOW = 'mate'
+EARLY = 30            # a check this much before its time is on time
+LOOK_BACK = 7 * 86400  # how far before the start the bot's [decide] comments are looked for
+RED = {'FAILURE', 'ERROR', 'CANCELLED', 'TIMED_OUT', 'ACTION_REQUIRED', 'STARTUP_FAILURE'}
+GREEN = {'SUCCESS', 'NEUTRAL', 'SKIPPED'}
+
+# What the agent may do without asking: each level, what it does, and a short form for mate status.
+LEVELS = (
+    ('watch', 'Reports and asks; decides nothing. Every change and every question goes to the owner as a [decide] '
+              'comment with its push.',
+     'reports and asks; decides nothing'),
+    ('recommend', 'Takes the recommended option where it follows from something written, and writes it on the issue; '
+                  'has conflicting pull requests rebased; sends red checks back to their sessions; files deferred '
+                  'points and new defects; queues a defect that blocks the running milestone; builds what the brief '
+                  'names once the awaited issues are merged.',
+     'the default; takes the recommended option where it follows from something written'),
+    ('act', 'All of Recommend, and takes up open issues of the next milestone that have no open question.',
+     'all of recommend, and takes up open issues of the next milestone'),
+)
+LEVEL_NAMES = tuple(x[0] for x in LEVELS)
+NEVER = 'At every level, never: merging, signing, accepting a plan, deleting, changing a JSON format, installing.'
+
+USAGE = ('usage: mate start [-d] [--every <minutes>] [--autonomy <level>] [<issue>...]\n'
+         '       mate stop | mate status | mate check | mate notify <title> <message> <url>')
+
+
+class SettingsError(Exception):
+    pass
+
+
+class GhError(Exception):
+    pass
+
+
+class Ended(Exception):
+    """A signal to end: raised by the handler, so that a lock held is let go before the watch is stopped."""
+
+
+# ---- the settings ----
+
+KEY = re.compile(r'([A-Za-z_][A-Za-z0-9_]*):(?:[ ]+(.*))?$')
+ITEM = re.compile(r'[ ]*-(?:[ ]+(.*))?$')
+SINGLE = re.compile(r"'((?:[^']|'')*)'$")
+DOUBLE = re.compile(r'"([^"\\]*)"$')
+NULLS = {'~', 'null', 'Null', 'NULL'}
+
+
+def _cut_comment(v):
+    """The value without a trailing comment: a # after a space, outside quotes."""
+    q = None
+    for i, c in enumerate(v):
+        if q:
+            if c == q:
+                q = None
+        elif c in '\'"':
+            q = c
+        elif c == '#' and (i == 0 or v[i - 1] in ' \t'):
+            return v[:i].rstrip()
+    return v.rstrip()
+
+
+def _scalar(s, n):
+    s = s.strip()
+    if not s:
+        raise SettingsError(f'line {n}: an empty value')
+    if s[0] == "'":
+        m = SINGLE.match(s)
+        if not m:
+            raise SettingsError(f'line {n}: a quote that is not closed')
+        return m.group(1).replace("''", "'")
+    if s[0] == '"':
+        m = DOUBLE.match(s)
+        if not m:
+            raise SettingsError(f'line {n}: a double quote not closed, or a backslash (not understood)')
+        return m.group(1)
+    if s[0] in '&*!{}[]|>%@`,' or s in ('-', '?') or s.startswith(('- ', '? ')):
+        raise SettingsError(f'line {n}: not understood (anchors, aliases, tags, maps and blocks are not read)')
+    if ': ' in s or s.endswith(':') or s == '<<':
+        raise SettingsError(f'line {n}: not understood (only one key a line, and no nested maps)')
+    if s in NULLS:
+        raise SettingsError(f'line {n}: an empty value')
+    return s
+
+
+def _split_flow(inner, n):
+    items, q, cur = [], None, ''
+    for c in inner:
+        if q:
+            if c == q:
+                q = None
+        elif c in '\'"':
+            q = c
+        elif c == ',':
+            items.append(cur)
+            cur = ''
+            continue
+        cur += c
+    if q:
+        raise SettingsError(f'line {n}: a quote that is not closed')
+    items.append(cur)
+    out = []
+    for x in items:
+        if x.strip()[:1] in ('[', '{'):
+            raise SettingsError(f'line {n}: a list in a list is not read')
+        out.append(_scalar(x, n))
+    return out
+
+
+def _value(v, n):
+    if v[0] == '[':
+        if not v.endswith(']'):
+            raise SettingsError(f'line {n}: a list that is not closed')
+        inner = v[1:-1].strip()
+        return _split_flow(inner, n) if inner else []
+    return _scalar(v, n)
+
+
+def parse_yaml(text):
+    """A flat YAML subset: "key: scalar", "key: [a, b]", and "key:" followed by "  - a" lines; comments. Anything
+    else is refused with its line, never its value."""
+    out, block, opened = {}, None, {}
+    for n, raw in enumerate(text.split('\n'), 1):
+        line = raw.rstrip()
+        if not line.strip() or line.lstrip().startswith('#'):
+            continue
+        if '\t' in line[:len(line) - len(line.lstrip())]:
+            raise SettingsError(f'line {n}: a tab in the indentation')
+        m = ITEM.match(line)
+        if m and (line[0] == ' ' or line.startswith('-')):
+            if block is None:
+                raise SettingsError(f'line {n}: a list item with no key above it')
+            item = _cut_comment(m.group(1) or '')
+            if item[:1] in ('[', '{'):
+                raise SettingsError(f'line {n}: a list in a list is not read')
+            out[block].append(_scalar(item, n))
+            continue
+        if line[0] == ' ':
+            raise SettingsError(f'line {n}: only a list item may be indented')
+        m = KEY.match(line)
+        if not m:
+            raise SettingsError(f'line {n}: not "key: value"')
+        k = m.group(1)
+        if k in out:
+            raise SettingsError(f'line {n}: {k} is written twice')
+        v = _cut_comment(m.group(2) or '')
+        if v:
+            out[k], block = _value(v, n), None
+        else:
+            out[k], block, opened[k] = [], k, n
+    for k, n in opened.items():
+        if not out[k]:
+            raise SettingsError(f'line {n}: {k} has no value')
+    return out
+
+
+REPO = re.compile(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$')
+ACCOUNT = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.\[\]-]*$')
+SESSION = re.compile(r'[A-Za-z0-9_-]+$')
+TOPIC = re.compile(r'[A-Za-z0-9_-]{1,64}$')
+SERVER = re.compile(r'https?://[^\s/]+(/\S*)?$')
+DEFAULTS = {'interval': 4, 'autonomy': 'recommend', 'tmux_session': 'mate', 'start_wait': 15,
+            'ntfy_server': 'https://ntfy.sh', 'ntfy_topic': None}
+REQUIRED = ('repositories', 'owner', 'bot', 'agent', 'brief')
+KNOWN = set(REQUIRED) | set(DEFAULTS)
+
+
+def config_path():
+    base = os.environ.get('XDG_CONFIG_HOME', '')
+    if not os.path.isabs(base):
+        base = os.path.join(os.path.expanduser('~'), '.config')
+    return os.path.join(base, 'first-mate', 'config.yml')
+
+
+def _number(d, k, low, high):
+    v = d[k]
+    if not isinstance(v, str) or not v.isdigit() or not low <= int(v) <= high:
+        raise SettingsError(f'{k}: a whole number from {low} to {high}')
+    return int(v)
+
+
+def _word(d, k, pattern, what):
+    v = d[k]
+    if not isinstance(v, str) or not pattern.match(v):
+        raise SettingsError(f'{k}: {what}')
+    return v
+
+
+def read_settings(path=None):
+    """The settings, checked and with their defaults; SettingsError where the file is missing or wrong. No message
+    says a value: the topic is a secret."""
+    path = path or config_path()
+    try:
+        with open(path, encoding='utf-8') as f:
+            text = f.read()
+    except FileNotFoundError:
+        raise SettingsError(f'{path}: no settings; write them first (see the README)')
+    except (OSError, UnicodeDecodeError) as e:
+        raise SettingsError(f'{path}: cannot be read ({type(e).__name__})')
+    try:
+        d = parse_yaml(text)
+        for k in d:
+            if k not in KNOWN:
+                raise SettingsError(f'{k}: not a setting ({", ".join(sorted(KNOWN))})')
+        for k in REQUIRED:
+            if k not in d:
+                raise SettingsError(f'{k}: missing')
+        s = dict(DEFAULTS)
+        s.update(d)
+        if 'interval' in d:
+            s['interval'] = _number(d, 'interval', 2, 30)
+        if 'start_wait' in d:
+            s['start_wait'] = _number(d, 'start_wait', 0, 600)
+        r = d['repositories']
+        if not isinstance(r, list) or not r or not all(REPO.match(x) for x in r):
+            raise SettingsError('repositories: a list of one or more owner/name')
+        if s['autonomy'] not in LEVEL_NAMES:
+            raise SettingsError(f'autonomy: one of {", ".join(LEVEL_NAMES)}')
+        _word(d, 'owner', ACCOUNT, 'one account name')
+        _word(d, 'bot', ACCOUNT, 'one account name')
+        if 'tmux_session' in d:
+            _word(d, 'tmux_session', SESSION, 'one tmux session name (letters, digits, _ and -)')
+        a = d['agent']
+        if not isinstance(a, list) or not a or not all(a):
+            raise SettingsError('agent: a list, the command and its arguments, e.g. [claude, --model, opus]')
+        b = d['brief']
+        if not isinstance(b, str) or not os.path.isabs(os.path.expanduser(b)):
+            raise SettingsError('brief: the full path of the brief')
+        s['brief'] = os.path.expanduser(b)
+        if 'ntfy_server' in d:
+            s['ntfy_server'] = _word(d, 'ntfy_server', SERVER, 'an http or https address').rstrip('/')
+        if 'ntfy_topic' in d:
+            _word(d, 'ntfy_topic', TOPIC, 'one word of letters, digits, _ and - (the value is not shown)')
+    except SettingsError as e:
+        raise SettingsError(f'{path}: {e}')
+    return s
+
+
+# ---- the state ----
+
+def state_dir():
+    base = os.environ.get('XDG_STATE_HOME', '')
+    if not os.path.isabs(base):
+        base = os.path.join(os.path.expanduser('~'), '.local', 'state')
+    return os.path.join(base, 'first-mate')
+
+
+def state_path():
+    return os.path.join(state_dir(), 'state.json')
+
+
+def load():
+    try:
+        with open(state_path(), encoding='utf-8') as f:
+            st = json.load(f)
+        return st if isinstance(st, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save(st):
+    os.makedirs(state_dir(), mode=0o700, exist_ok=True)
+    tmp = f'{state_path()}.{os.getpid()}.tmp'
+    with open(tmp, 'w', encoding='utf-8') as f:
+        json.dump(st, f, indent=1)
+    os.replace(tmp, state_path())
+
+
+class Lock:
+    """One writer of the state at a time: the watcher, and the commands."""
+
+    def __enter__(self):
+        os.makedirs(state_dir(), mode=0o700, exist_ok=True)
+        self.f = open(state_path() + '.lock', 'a')
+        fcntl.flock(self.f, fcntl.LOCK_EX)
+        return self
+
+    def __exit__(self, *exc):
+        self.f.close()
+
+
+ISSUE = re.compile(r'(\d+|[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+#\d+)$')
+
+
+def issue_key(issue, settings):
+    """owner/name#n of an awaited issue given as n (of the first repository) or as owner/name#n."""
+    return issue if '#' in issue else f"{settings['repositories'][0]}#{issue}"
+
+
+def begin(st, issues, now, settings, every=None, autonomy=None):
+    """The state of a watch that starts now. every: the interval of this start, over the setting."""
+    new = {'on': True, 'since': now, 'issues': list(issues), 'autonomy': autonomy or settings['autonomy'],
+           'pid': None, 'last_check': None, 'result': None, 'seen': None, 'last': None}
+    if every is not None:
+        new['every'] = every
+    return new
+
+
+def every_of(st, settings):
+    e = st.get('every')
+    return e if isinstance(e, int) and not isinstance(e, bool) else settings['interval']
+
+
+def due(st, now, settings):
+    if not st.get('on'):
+        return False
+    last = last_tried(st)
+    return not last or now - last >= every_of(st, settings) * 60 - EARLY
+
+
+def last_tried(st):
+    """When a check was last tried, whether it read the forge or failed: the next is due an interval after it."""
+    return max(st.get('last_check') or 0, st.get('tried') or 0)
+
+
+def alive(pid):
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 1:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    try:   # a zombie is gone
+        with open(f'/proc/{pid}/stat') as f:
+            return f.read().rsplit(')', 1)[-1].split()[0] != 'Z'
+    except (OSError, IndexError):
+        return True
+
+
+# ---- what the forge says ----
+
+def iso(t):
+    return time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(t))
+
+
+def epoch(s):
+    try:
+        return calendar.timegm(time.strptime(s, '%Y-%m-%dT%H:%M:%SZ'))
+    except (TypeError, ValueError):
+        return 0
+
+
+def gh(args):
+    try:
+        r = subprocess.run(['gh', *args], capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise GhError(f'gh {args[0]} {args[1]}: {type(e).__name__}')
+    if r.returncode != 0:
+        raise GhError(f"gh {args[0]} {args[1]}: {(r.stderr.strip().splitlines() or ['failed'])[-1]}")
+    return r.stdout
+
+
+def gh_json(args):
+    try:
+        return json.loads(gh(args) or 'null')
+    except ValueError:
+        raise GhError(f'gh {args[0]} {args[1]}: not JSON')
+
+
+def checks_of(rollup):
+    """The state of a pull request's checks: red, pending, green, or none."""
+    states = []
+    for c in rollup or []:
+        if c.get('__typename') == 'StatusContext':
+            states.append({'SUCCESS': 'SUCCESS', 'PENDING': 'PENDING', 'EXPECTED': 'PENDING'}.get(c.get('state'),
+                                                                                                  'FAILURE'))
+        elif c.get('status') != 'COMPLETED':
+            states.append('PENDING')
+        else:
+            states.append(c.get('conclusion') or 'PENDING')
+    if not states:
+        return 'none'
+    if any(s in RED for s in states):
+        return 'red'
+    if all(s in GREEN for s in states):
+        return 'green'
+    return 'pending'
+
+
+def first_line(body):
+    return (body or '').split('\n', 1)[0].strip()
+
+
+def snapshot(settings, st):
+    """What a check sees: the open pull requests, the awaited issues, the new issues, the answers and the questions."""
+    rs, owner, bot, since = settings['repositories'], settings['owner'], settings['bot'], st['since']
+    prs, issues, new, answers, questions = {}, {}, {}, {}, []
+    for r in rs:
+        for p in gh_json(['pr', 'list', '-R', r, '--state', 'open', '--limit', '100', '--json',
+                          'number,isDraft,mergeable,statusCheckRollup,latestReviews,url']) or []:
+            prs[f"{r}#{p['number']}"] = {
+                'draft': bool(p.get('isDraft')), 'mergeable': p.get('mergeable') or 'UNKNOWN',
+                'checks': checks_of(p.get('statusCheckRollup')),
+                'approved': any((v.get('author') or {}).get('login') == bot and v.get('state') == 'APPROVED'
+                                for v in p.get('latestReviews') or []),
+                'url': p.get('url', '')}
+    for i in st.get('issues') or []:
+        k = issue_key(i, settings)
+        r, n = k.split('#')
+        v = gh_json(['issue', 'view', n, '-R', r, '--json', 'state'])
+        issues[k] = (v or {}).get('state', 'OPEN')
+    for r in rs:
+        for i in gh_json(['issue', 'list', '-R', r, '--state', 'all', '--limit', '100', '--search',
+                          f'created:>={iso(since)}', '--json', 'number,url,createdAt']) or []:
+            if epoch(i.get('createdAt')) >= since:
+                new[f"{r}#{i['number']}"] = i.get('url', '')
+    q = ' '.join(f'repo:{r}' for r in rs) + f' commenter:{bot} updated:>={iso(since - LOOK_BACK)}'
+    found = gh_json(['api', '-X', 'GET', 'search/issues', '-f', f'q={q}', '-f', 'per_page=100']) or {}
+    for it in found.get('items') or []:
+        r = it.get('repository_url', '').split('/repos/')[-1]
+        if r not in rs:
+            continue
+        where = f"{r}#{it['number']}"
+        out = gh(['api', '--paginate', f"repos/{r}/issues/{it['number']}/comments?per_page=100", '-q',
+                  '.[]|{id, login: .user.login, body, url: .html_url, at: .created_at}'])
+        cs = []
+        for line in out.splitlines():
+            try:
+                cs.append(json.loads(line))
+            except ValueError:
+                continue
+        cs.sort(key=lambda c: (c.get('at') or '', c.get('id') or 0))
+        asked = False
+        for c in cs:
+            if c.get('login') == bot and first_line(c.get('body')).startswith('[decide]'):
+                asked = True
+                questions.append({'where': where, 'url': c.get('url', ''), 'answered': False,
+                                  'title': first_line(c.get('body'))[len('[decide]'):].strip()})
+            elif c.get('login') == bot:
+                # the agent's reply to an answer: the answered questions of the item leave the list
+                questions = [x for x in questions if not (x['where'] == where and x['answered'])]
+            elif c.get('login') == owner and asked:
+                for x in questions:
+                    if x['where'] == where:
+                        x['answered'] = True
+                if epoch(c.get('at')) >= since:
+                    answers[str(c.get('id'))] = {'where': where, 'url': c.get('url', '')}
+    return {'prs': prs, 'issues': issues, 'new': new, 'answers': answers, 'questions': questions}
+
+
+def changes(before, now, settings):
+    """The lines of what changed from before (None at the first check) to now."""
+    out = []
+    first = before is None
+    bp = (before or {}).get('prs', {})
+    for k, p in now['prs'].items():
+        was = bp.get(k)
+        if was is None:
+            if first:
+                if p['mergeable'] == 'CONFLICTING':
+                    out.append(f'{k} CONFLICTING')
+                if p['checks'] == 'red':
+                    out.append(f'{k} checks red')
+            else:
+                out.append(f'new pull request {k}')
+                if p['mergeable'] == 'CONFLICTING':
+                    out.append(f'{k} CONFLICTING')
+            continue
+        if p['mergeable'] != was['mergeable']:
+            if p['mergeable'] == 'CONFLICTING':
+                out.append(f'{k} CONFLICTING')
+            elif was['mergeable'] == 'CONFLICTING' and p['mergeable'] == 'MERGEABLE':
+                out.append(f'{k} merges again')
+        if p['draft'] != was['draft']:
+            out.append(f'{k} back to draft' if p['draft'] else f'{k} ready for review')
+        if p['checks'] != was['checks']:
+            if p['checks'] == 'red':
+                out.append(f'{k} checks red')
+            elif p['checks'] == 'green' and was['checks'] == 'red':
+                out.append(f'{k} checks green')
+        if p['approved'] and not was['approved']:
+            out.append(f"{k} approved by {settings['bot']}")
+    if not first:
+        out += [f'{k} no longer open' for k in bp if k not in now['prs']]
+    bi = (before or {}).get('issues', {})
+    for k, s in now['issues'].items():
+        if s != bi.get(k, 'OPEN'):
+            out.append(f'{k} closed' if s == 'CLOSED' else f'{k} reopened')
+    bn = (before or {}).get('new', {})
+    out += [f'new issue {k}' for k in now['new'] if k not in bn]
+    ba = (before or {}).get('answers', {})
+    out += [f"answer by {settings['owner']} on {a['where']}: {a['url']}" for i, a in now['answers'].items()
+            if i not in ba]
+    return out
+
+
+def ready(p):
+    """A pull request that waits for the person: not a draft, approved by the bot, green, and merging."""
+    return (not p['draft'] and p['approved'] and p['checks'] in ('green', 'none')
+            and p['mergeable'] != 'CONFLICTING')
+
+
+# ---- the push ----
+
+def push(settings, title, message, url):
+    """One push through ntfy: (True, '') or (False, why). The address with the topic goes to curl on its standard
+    input, never on its command line, and curl's own words are never shown."""
+    if not settings.get('ntfy_topic'):
+        return False, 'no ntfy_topic is set in the settings'
+    one = lambda s: ' '.join(str(s).split())  # noqa: E731  a header is one line
+    cfg = 'url = "%s/%s"\n' % (settings['ntfy_server'], settings['ntfy_topic'])
+    args = ['curl', '-fsS', '-o', '/dev/null', '--max-time', '15', '-K', '-', '-H', f'Title: {one(title)}',
+            '-H', 'Tags: robot']
+    if url:
+        args += ['-H', f'Click: {one(url)}']
+    args += ['--data-raw', str(message)]   # never --data-binary: a message that starts with @ would name a file
+    try:
+        r = subprocess.run(args, input=cfg, capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return False, f'the push failed ({type(e).__name__})'
+    if r.returncode != 0:
+        return False, f'the push failed (curl exit {r.returncode})'
+    return True, ''
+
+
+# ---- tmux ----
+
+def tmux(*args):
+    try:
+        return subprocess.run(['tmux', *args], capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        return subprocess.CompletedProcess(args, 1, '', '')
+
+
+def target(settings):
+    return f"{settings['tmux_session']}:{WINDOW}"
+
+
+def window_there(settings):
+    r = tmux('list-windows', '-t', settings['tmux_session'], '-F', '#{window_name}')
+    return r.returncode == 0 and WINDOW in r.stdout.split()
+
+
+def type_lines(settings, lines):
+    for line in lines:
+        tmux('send-keys', '-t', target(settings), '-l', PREFIX + line)
+        tmux('send-keys', '-t', target(settings), 'Enter')
+
+
+def open_window(settings):
+    s = settings['tmux_session']
+    if tmux('has-session', '-t', s).returncode == 0:
+        r = tmux('new-window', '-d', '-t', f'{s}:', '-n', WINDOW)
+    else:
+        r = tmux('new-session', '-d', '-s', s, '-n', WINDOW)
+    return r.returncode == 0
+
+
+def close_window(settings, limit=60):
+    """/exit to the agent, a wait for its shell, then the window closed."""
+    if not window_there(settings):
+        return
+    w = target(settings)
+    tmux('send-keys', '-t', w, 'Escape')
+    time.sleep(0.5)
+    tmux('send-keys', '-t', w, '-l', '/exit')
+    tmux('send-keys', '-t', w, 'Enter')
+    end = time.time() + limit
+    while time.time() < end:
+        r = tmux('display-message', '-p', '-t', w, '#{pane_current_command}')
+        if r.returncode != 0 or r.stdout.strip() in ('bash', 'sh', 'dash', 'zsh', 'fish', 'ksh'):
+            break
+        time.sleep(2)
+    tmux('kill-window', '-t', w)
+
+
+# ---- a check ----
+
+def check(settings, window, now):
+    """Check now: the lines to send, each without its prefix; the state is written. What waits for the person is
+    pushed where a topic is set."""
+    pushes = []
+    with Lock():
+        st = load()
+        if not st.get('on'):
+            return []
+        st['tried'] = now
+        try:
+            snap = snapshot(settings, st)
+        except GhError as e:
+            st['result'] = f'failed: {e}'
+            save(st)
+            return []
+        st['last_check'] = now
+        lines = changes(st.get('seen'), snap, settings)
+        # a pull request that became ready since the check before is pushed, the window there or not
+        now_ready = [k for k, p in snap['prs'].items() if ready(p)]
+        if st.get('ready') is not None:
+            pushes += [(f'Ready: {k}', f"Approved by {settings['bot']}; it waits for you.", snap['prs'][k]['url'])
+                       for k in now_ready if k not in st['ready']]
+        st['ready'] = now_ready
+        if not window:
+            if not st.get('gone_pushed'):   # once, until the window is back
+                pushes.append(('First Mate: window gone', f'The window {WINDOW} is not there; changes wait for it.',
+                               ''))
+                st['gone_pushed'] = True
+            st['result'] = f'the window {WINDOW} is not there: nothing sent' + (
+                f' ({len(lines)} waiting)' if lines else '')
+            if st.get('seen') is not None:
+                st['seen']['questions'] = snap['questions']
+        else:
+            st['gone_pushed'] = False
+            st['seen'] = snap
+            st['result'] = f"{len(lines)} change{'' if len(lines) == 1 else 's'} sent" if lines else 'no change'
+            if lines:
+                st['last'] = {'t': now, 'lines': [PREFIX + x for x in lines]}
+        failed = []
+        if settings.get('ntfy_topic'):
+            for p in pushes:
+                ok, why = push(settings, *p)
+                if not ok:
+                    failed.append(why)
+        if failed:
+            st['result'] += f'; {failed[-1]}'
+        save(st)
+        return lines if window else []
+
+
+# ---- the commands ----
+
+def say(msg):
+    print(f'mate: {msg}', file=sys.stderr)
+
+
+def when(t):
+    return time.strftime('%Y-%m-%d %H:%M', time.localtime(t))
+
+
+def stop_now(settings, me=None):
+    """Marks off, ends the watcher (but where it is this process), and closes the window. False where it was off."""
+    with Lock():
+        st = load()
+        if not st.get('on'):
+            return False
+        pid = st.get('pid')
+        st.update(on=False, until=time.time(), pid=None)
+        save(st)
+    if pid != me and alive(pid):
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+    close_window(settings)
+    return True
+
+
+def _ended(signum, frame):
+    raise Ended()
+
+
+def on_signals():
+    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(sig, _ended)
+
+
+def watch(settings):
+    """The watcher: a check at each interval while the watch is on and this process is its watcher. A signal ends
+    it, and the watch with it where it still is this one's."""
+    me = os.getpid()
+    on_signals()
+    try:
+        with Lock():
+            st = load()
+            if st.get('on') and st.get('pid') in (None, me):
+                st['pid'] = me
+                save(st)
+        while True:
+            st = load()
+            if not st.get('on') or st.get('pid') != me:
+                return 0
+            now = time.time()
+            if due(st, now, settings):
+                type_lines(settings, check(settings, window_there(settings), now))
+                continue
+            time.sleep(max(1, min(15, (last_tried(st) or now) + every_of(st, settings) * 60 - EARLY - now)))
+    except Ended:
+        st = load()
+        if st.get('on') and st.get('pid') == me:
+            stop_now(settings, me)
+        return 0
+
+
+def cmd_start(settings, args):
+    detach, every, level, issues = False, None, None, []
+    while args:
+        a = args.pop(0)
+        if a in ('-d', '--detach'):
+            detach = True
+        elif a in ('--every', '--autonomy'):
+            if not args:
+                say(f"start: {a} needs {'minutes' if a == '--every' else 'a level'}")
+                return 2
+            v = args.pop(0)
+            if a == '--every':
+                if not v.isdigit() or not 2 <= int(v) <= 30:
+                    say('start: --every: a whole number of minutes from 2 to 30')
+                    return 2
+                every = int(v)
+            else:
+                if v not in LEVEL_NAMES:
+                    say(f"start: --autonomy: one of {', '.join(LEVEL_NAMES)}")
+                    return 2
+                level = v
+        elif a.startswith('-'):
+            say(f'start: {a} is not an option\n{USAGE}')
+            return 2
+        elif ISSUE.match(a):
+            issues.append(a)
+        else:
+            say('start: an issue is a number, or owner/name#number')
+            return 2
+    if not os.path.isfile(settings['brief']):
+        say(f"start: write the brief {settings['brief']} first")
+        return 2
+    on_signals()   # a signal from here on stops what was started, the window and the agent included
+    try:
+        return start_watch(settings, detach, every, level, issues)
+    except Ended:
+        stop_now(settings, os.getpid())
+        return 0
+
+
+def start_watch(settings, detach, every, level, issues):
+    if window_there(settings):
+        say(f"start: a window {WINDOW} is already open in the tmux session {settings['tmux_session']}; close it first")
+        return 1
+    with Lock():
+        st = load()
+        if st.get('on') and alive(st.get('pid')):
+            say(f"start: the First Mate is already on, since {when(st['since'])} (mate stop first)")
+            return 1
+        st = begin(st, issues, time.time(), settings, every, level)
+        if not detach:
+            st['pid'] = os.getpid()
+        save(st)
+    if not open_window(settings):
+        with Lock():
+            st = load()
+            st.update(on=False, until=time.time(), pid=None)
+            save(st)
+        say(f"start: no window could be opened in the tmux session {settings['tmux_session']}")
+        return 1
+    w = target(settings)
+    tmux('send-keys', '-t', w, ' '.join(shlex.quote(x) for x in settings['agent']), 'Enter')
+    time.sleep(settings['start_wait'])
+    tmux('send-keys', '-t', w, '-l', f"Read {settings['brief']} and run it.")
+    tmux('send-keys', '-t', w, 'Enter')
+    awaited = ', '.join(issue_key(i, settings) for i in issues) or 'none'
+    if detach:
+        p = subprocess.Popen([sys.executable, os.path.abspath(__file__), 'watch'], stdin=subprocess.DEVNULL,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        with Lock():
+            st = load()
+            if st.get('on') and st.get('pid') in (None, p.pid):
+                st['pid'] = p.pid
+                save(st)
+        print(f'First Mate: on; window {w}; issues awaited: {awaited}; the watcher runs beside it (pid {p.pid})')
+        return 0
+    print(f'First Mate: on; window {w}; issues awaited: {awaited}; the watcher runs here until mate stop', flush=True)
+    return watch(settings)
+
+
+def cmd_stop(settings):
+    if not stop_now(settings):
+        say('stop: the First Mate is off')
+        return 1
+    print(f'First Mate: off; the window {WINDOW} is closed')
+    return 0
+
+
+def cmd_check(settings):
+    if not load().get('on'):
+        say('check: the First Mate is off')
+        return 1
+    lines = check(settings, window_there(settings), time.time())
+    type_lines(settings, lines)
+    for x in lines:
+        print(PREFIX + x)
+    result = load().get('result') or ''
+    print(f'last check: {result}')
+    return 1 if result.startswith('failed') else 0
+
+
+def level_line(level):
+    return f"autonomy: {level} ({next(s for n, _, s in LEVELS if n == level)})"
+
+
+def cmd_status(settings):
+    st = load()
+    if not st.get('on'):
+        print('First Mate: off')
+        if st.get('until'):
+            print(f"last on from {when(st['since'])} to {when(st['until'])}")
+        return 1
+    running = alive(st.get('pid'))
+    if running:
+        print(f"First Mate: running since {when(st['since'])} (watcher pid {st['pid']})")
+    else:
+        print(f"First Mate: on since {when(st['since'])}, but its watcher is not running (mate stop, then mate start)")
+    print(level_line(st.get('autonomy') or settings['autonomy']))
+    n = every_of(st, settings)
+    last = f"last check {time.strftime('%H:%M', time.localtime(st['last_check']))}: {st.get('result')}" \
+        if st.get('last_check') else (f"not checked yet: {st['result']}" if st.get('result') else 'not checked yet')
+    print(f"checks every {n} minute{'' if n == 1 else 's'}; {last}")
+    print(f"window {target(settings)}: {'there' if window_there(settings) else 'gone'}")
+    print(f"repositories: {', '.join(settings['repositories'])}")
+    print(f"accounts: owner {settings['owner']}, bot {settings['bot']}")
+    seen = st.get('seen') or {}
+    aw = [issue_key(i, settings) for i in st.get('issues') or []]
+    print('issues awaited: ' + (', '.join(f"{k} {seen.get('issues', {}).get(k, 'OPEN').lower()}" for k in aw)
+                                or 'none'))
+    if st.get('last'):
+        print(f"last change: {time.strftime('%H:%M', time.localtime(st['last']['t']))}")
+        for x in st['last']['lines']:
+            print(f'  {x}')
+    qs = [x for x in seen.get('questions', []) if not x.get('answered')]
+    ready_prs = [(k, p) for k, p in seen.get('prs', {}).items() if ready(p)]
+    print('left for you:')
+    print(f'  questions open: {len(qs)}')
+    for x in qs:
+        print(f"    {x['where']} {x['url']}")
+    print(f'  pull requests ready: {len(ready_prs)}')
+    for k, p in ready_prs:
+        print(f"    {k} {p['url']}")
+    print(NEVER)
+    return 0 if running else 1
+
+
+def cmd_notify(settings, args):
+    if len(args) != 3:
+        say('usage: mate notify <title> <message> <url>')
+        return 2
+    ok, why = push(settings, *args)
+    if not ok:
+        say(f'notify: {why}')
+        return 1
+    print(f'Pushed: {args[0]}')
+    return 0
+
+
+def main(argv):
+    if not argv or argv[0] in ('-h', '--help', 'help'):
+        print(USAGE, file=sys.stderr if not argv else sys.stdout)
+        return 2 if not argv else 0
+    cmd, rest = argv[0], argv[1:]
+    commands = ('start', 'stop', 'status', 'check', 'notify', 'watch')
+    if cmd not in commands:
+        say(f'{cmd} is not a command\n{USAGE}')
+        return 2
+    if cmd in ('stop', 'status', 'check', 'watch') and rest:
+        say(f'{cmd} takes no arguments')
+        return 2
+    try:
+        settings = read_settings()
+    except SettingsError as e:
+        say(str(e))
+        return 2
+    if cmd == 'start':
+        return cmd_start(settings, list(rest))
+    if cmd == 'stop':
+        return cmd_stop(settings)
+    if cmd == 'status':
+        return cmd_status(settings)
+    if cmd == 'check':
+        return cmd_check(settings)
+    if cmd == 'notify':
+        return cmd_notify(settings, rest)
+    return watch(settings)
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))
