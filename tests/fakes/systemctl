@@ -1,0 +1,29 @@
+#!/usr/bin/env python3
+"""A stand-in for systemctl: each call is a JSON line of $FAKE_SYSTEMD.log; the units enabled are the lines of the
+file $FAKE_SYSTEMD (is-enabled answers from it, enable and disable write it). $FAKE_SYSTEMD_FAIL: every call fails."""
+import json
+import os
+import sys
+
+a = sys.argv[1:]
+path = os.environ['FAKE_SYSTEMD']
+with open(path + '.log', 'a') as f:
+    f.write(json.dumps(a) + '\n')
+if os.environ.get('FAKE_SYSTEMD_FAIL'):
+    print('Failed to connect to bus', file=sys.stderr)
+    sys.exit(1)
+try:
+    with open(path) as f:
+        on = set(f.read().split())
+except OSError:
+    on = set()
+words = [x for x in a if not x.startswith('-')]
+cmd, units = (words[0], words[1:]) if words else ('', [])
+if cmd == 'is-enabled':
+    print('\n'.join('enabled' if u in on else 'disabled' for u in units))
+    sys.exit(0 if units and all(u in on for u in units) else 1)
+if cmd in ('enable', 'disable'):
+    on = on | set(units) if cmd == 'enable' else on - set(units)
+    with open(path, 'w') as f:
+        f.write('\n'.join(sorted(on)))
+sys.exit(0)
