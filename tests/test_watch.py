@@ -120,6 +120,36 @@ class Watch(unittest.TestCase):
         st['last_check'] = NOW - 4 * 60
         self.assertFalse(mate.due(st, NOW, self.settings))
 
+    # ---- review of PR #2 ----
+    def titles(self):
+        return [a for c in self.w.curl_calls() for a in c['args'] if a.startswith('Title: ')]
+
+    def test_f1_a_failed_check_is_not_tried_again_before_the_interval(self):
+        self.begin()
+        self.check({'fail': 1})
+        st = mate.load()
+        self.assertFalse(mate.due(st, NOW + 60, self.settings))
+        self.assertTrue(mate.due(st, NOW + 4 * 60, self.settings))
+
+    def test_f4_the_window_gone_push_is_sent_once_and_again_after_it_was_back(self):
+        self.begin()
+        self.check({}, window=False)
+        self.check({'fail': 1}, window=False)
+        self.check({}, window=False)
+        self.assertEqual(self.titles(), ['Title: First Mate: window gone'])
+        self.check({}, window=True)
+        self.check({}, window=False)
+        self.assertEqual(self.titles(), ['Title: First Mate: window gone'] * 2)
+
+    def test_f5_a_ready_pr_is_pushed_while_the_window_is_gone_and_once(self):
+        self.begin()
+        self.check({'prs': {REPO: [pr(3)]}})
+        table = {'prs': {REPO: [pr(3, draft=False, approved=True)]}}
+        self.check(table, window=False)
+        self.assertIn(f'Title: Ready: {REPO}#3', self.titles())
+        self.check(table, window=True)
+        self.assertEqual(self.titles().count(f'Title: Ready: {REPO}#3'), 1)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -341,7 +341,13 @@ def every_of(st, settings):
 def due(st, now, settings):
     if not st.get('on'):
         return False
-    return not st.get('last_check') or now - st['last_check'] >= every_of(st, settings) * 60 - EARLY
+    last = last_tried(st)
+    return not last or now - last >= every_of(st, settings) * 60 - EARLY
+
+
+def last_tried(st):
+    """When a check was last tried, whether it read the forge or failed: the next is due an interval after it."""
+    return max(st.get('last_check') or 0, st.get('tried') or 0)
 
 
 def alive(pid):
@@ -536,7 +542,7 @@ def push(settings, title, message, url):
             '-H', 'Tags: robot']
     if url:
         args += ['-H', f'Click: {one(url)}']
-    args += ['--data-binary', str(message)]
+    args += ['--data-raw', str(message)]   # never --data-binary: a message that starts with @ would name a file
     try:
         r = subprocess.run(args, input=cfg, capture_output=True, text=True, timeout=30)
     except (OSError, subprocess.TimeoutExpired) as e:
@@ -607,6 +613,7 @@ def check(settings, window, now):
         st = load()
         if not st.get('on'):
             return []
+        st['tried'] = now
         try:
             snap = snapshot(settings, st)
         except GhError as e:
@@ -615,20 +622,23 @@ def check(settings, window, now):
             return []
         st['last_check'] = now
         lines = changes(st.get('seen'), snap, settings)
+        # a pull request that became ready since the check before is pushed, the window there or not
+        now_ready = [k for k, p in snap['prs'].items() if ready(p)]
+        if st.get('ready') is not None:
+            pushes += [(f'Ready: {k}', f"Approved by {settings['bot']}; it waits for you.", snap['prs'][k]['url'])
+                       for k in now_ready if k not in st['ready']]
+        st['ready'] = now_ready
         if not window:
-            if 'not there' not in (st.get('result') or ''):
+            if not st.get('gone_pushed'):   # once, until the window is back
                 pushes.append(('First Mate: window gone', f'The window {WINDOW} is not there; changes wait for it.',
                                ''))
+                st['gone_pushed'] = True
             st['result'] = f'the window {WINDOW} is not there: nothing sent' + (
                 f' ({len(lines)} waiting)' if lines else '')
             if st.get('seen') is not None:
                 st['seen']['questions'] = snap['questions']
         else:
-            before = st.get('seen')
-            if before is not None:   # a pull request that became ready since the check before
-                bp = before.get('prs', {})
-                pushes += [(f'Ready: {k}', f"Approved by {settings['bot']}; it waits for you.", p['url'])
-                           for k, p in snap['prs'].items() if ready(p) and not (k in bp and ready(bp[k]))]
+            st['gone_pushed'] = False
             st['seen'] = snap
             st['result'] = f"{len(lines)} change{'' if len(lines) == 1 else 's'} sent" if lines else 'no change'
             if lines:
@@ -677,12 +687,16 @@ def _ended(signum, frame):
     raise Ended()
 
 
+def on_signals():
+    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(sig, _ended)
+
+
 def watch(settings):
     """The watcher: a check at each interval while the watch is on and this process is its watcher. A signal ends
     it, and the watch with it where it still is this one's."""
     me = os.getpid()
-    signal.signal(signal.SIGTERM, _ended)
-    signal.signal(signal.SIGINT, _ended)
+    on_signals()
     try:
         with Lock():
             st = load()
@@ -697,7 +711,7 @@ def watch(settings):
             if due(st, now, settings):
                 type_lines(settings, check(settings, window_there(settings), now))
                 continue
-            time.sleep(max(1, min(15, (st['last_check'] or now) + every_of(st, settings) * 60 - EARLY - now)))
+            time.sleep(max(1, min(15, (last_tried(st) or now) + every_of(st, settings) * 60 - EARLY - now)))
     except Ended:
         st = load()
         if st.get('on') and st.get('pid') == me:
@@ -737,6 +751,15 @@ def cmd_start(settings, args):
     if not os.path.isfile(settings['brief']):
         say(f"start: write the brief {settings['brief']} first")
         return 2
+    on_signals()   # a signal from here on stops what was started, the window and the agent included
+    try:
+        return start_watch(settings, detach, every, level, issues)
+    except Ended:
+        stop_now(settings, os.getpid())
+        return 0
+
+
+def start_watch(settings, detach, every, level, issues):
     if window_there(settings):
         say(f"start: a window {WINDOW} is already open in the tmux session {settings['tmux_session']}; close it first")
         return 1

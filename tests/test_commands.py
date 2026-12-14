@@ -234,6 +234,45 @@ class Commands(unittest.TestCase):
         with open(self.w.state_path()) as f:
             self.assertNotIn(TOPIC, f.read())
 
+    # ---- review of PR #2 ----
+    def test_f1_the_watcher_with_gh_failing_does_not_call_gh_again_before_the_interval(self):
+        self.w.set_gh({'fail': 1})
+        self.start()
+        self.assertTrue(wait_for(lambda: 'failed' in (self.w.state().get('result') or '')))
+        time.sleep(2)
+        with open(self.w.gh_table + '.log') as f:
+            calls = f.read().splitlines()
+        self.assertEqual(len(calls), 1, calls[:5])
+
+    def test_f2_a_message_starting_with_at_reaches_curl_as_data(self):
+        r = self.run_mate('notify', 'Decide: #7', '@owner which way', 'https://example.org/7')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        (call,) = self.w.curl_calls()
+        self.assertNotIn('--data-binary', call['args'])
+        i = call['args'].index('--data-raw')
+        self.assertEqual(call['args'][i + 1], '@owner which way')
+
+    def test_f3_a_signal_during_start_wait_stops_cleanly(self):
+        with open(self.w.conf) as f:
+            text = f.read()
+        with open(self.w.conf, 'w') as f:
+            f.write(text.replace('start_wait: 0', 'start_wait: 5'))
+        for sig in (signal.SIGTERM, signal.SIGHUP):
+            self.w.set_windows({'work': ['bash']})
+            p = subprocess.Popen([sys.executable, MATE, 'start'], env=self.w.env, cwd=self.w.home,
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            try:
+                self.assertTrue(wait_for(lambda: 'mate' in self.w.windows()['work']))
+                time.sleep(0.3)
+                p.send_signal(sig)
+                out, err = p.communicate(timeout=20)
+            finally:
+                if p.poll() is None:
+                    p.kill()
+            self.assertEqual(p.returncode, 0, (sig, err))
+            self.assertFalse(self.w.state()['on'], sig)
+            self.assertNotIn('mate', self.w.windows()['work'], sig)
+
 
 if __name__ == '__main__':
     unittest.main()
