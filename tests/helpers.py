@@ -1,0 +1,129 @@
+"""What the tests share: mate loaded as a module, and a world of its own for each test: a temporary HOME with its
+settings, fake tmux, gh and curl first on PATH, and a way to run mate as a process in it. Nothing real is asked."""
+import importlib.machinery
+import importlib.util
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+MATE = os.path.join(ROOT, 'mate')
+FAKES = os.path.join(ROOT, 'tests', 'fakes')
+TOPIC = 'example-topic'
+REPO = 'example/repo'
+OTHER = 'example/other'
+
+CONFIG = f"""# the settings of a test
+repositories: [{REPO}, {OTHER}]
+interval: 4
+owner: example-owner
+bot: example-bot
+agent:
+  - claude
+  - --model
+  - opus
+tmux_session: work
+brief: ~/brief.md
+start_wait: 0
+ntfy_topic: {TOPIC}
+"""
+
+
+def load_mate():
+    loader = importlib.machinery.SourceFileLoader('mate', MATE)
+    spec = importlib.util.spec_from_loader('mate', loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+def pr(n, mergeable='MERGEABLE', draft=True, checks=('SUCCESS',), approved=False, repo=REPO):
+    return {'number': n, 'isDraft': draft, 'mergeable': mergeable, 'url': f'https://github.com/{repo}/pull/{n}',
+            'statusCheckRollup': [{'__typename': 'CheckRun', 'status': 'COMPLETED', 'conclusion': c} for c in checks],
+            'latestReviews': [{'author': {'login': 'example-bot'}, 'state': 'APPROVED'}] if approved else []}
+
+
+def comment(i, login, body, at, repo=REPO, n=7):
+    return {'id': i, 'login': login, 'body': body, 'url': f'https://github.com/{repo}/issues/{n}#c{i}', 'at': at}
+
+
+class World:
+    """A temporary HOME with the settings, the fakes on PATH, and the tmux session `work` with no window `mate`."""
+
+    def __init__(self, config=CONFIG, brief=True):
+        self.home = tempfile.mkdtemp(prefix='mate-test-')
+        self.tmux = os.path.join(self.home, 'tmux')
+        os.makedirs(self.tmux)
+        self.conf = os.path.join(self.home, '.config', 'first-mate', 'config.yml')
+        if config is not None:
+            os.makedirs(os.path.dirname(self.conf))
+            with open(self.conf, 'w') as f:
+                f.write(config)
+        if brief:
+            with open(os.path.join(self.home, 'brief.md'), 'w') as f:
+                f.write('the brief\n')
+        self.gh_table = os.path.join(self.home, 'gh.json')
+        self.curl = os.path.join(self.home, 'curl.log')
+        self.set_gh({})
+        self.set_windows({'work': ['bash']})
+        self.env = {k: v for k, v in os.environ.items() if not k.startswith(('XDG_', 'FAKE_'))}
+        self.env.update(HOME=self.home, PATH=FAKES + os.pathsep + os.environ.get('PATH', ''),
+                        FAKE_TMUX_DIR=self.tmux, FAKE_GH=self.gh_table, FAKE_CURL=self.curl)
+
+    def close(self):
+        st = self.state()
+        pid = st.get('pid')
+        if isinstance(pid, int) and pid > 1:
+            try:
+                os.kill(pid, 15)
+            except OSError:
+                pass
+        shutil.rmtree(self.home, ignore_errors=True)
+
+    def set_gh(self, table):
+        with open(self.gh_table, 'w') as f:
+            json.dump(table, f)
+
+    def set_windows(self, w):
+        with open(os.path.join(self.tmux, 'windows.json'), 'w') as f:
+            json.dump(w, f)
+
+    def windows(self):
+        with open(os.path.join(self.tmux, 'windows.json')) as f:
+            return json.load(f)
+
+    def tmux_calls(self):
+        try:
+            with open(os.path.join(self.tmux, 'calls.log')) as f:
+                return [json.loads(x) for x in f]
+        except OSError:
+            return []
+
+    def typed(self):
+        """The lines typed into the window mate, in order (send-keys -l)."""
+        return [c[-1] for c in self.tmux_calls() if c[0] == 'send-keys' and '-l' in c]
+
+    def curl_calls(self):
+        try:
+            with open(self.curl) as f:
+                return [json.loads(x) for x in f]
+        except OSError:
+            return []
+
+    def state_path(self):
+        return os.path.join(self.home, '.local', 'state', 'first-mate', 'state.json')
+
+    def state(self):
+        try:
+            with open(self.state_path()) as f:
+                return json.load(f)
+        except (OSError, ValueError):
+            return {}
+
+    def run(self, *args, timeout=30, **extra):
+        env = dict(self.env, **extra)
+        return subprocess.run([sys.executable, MATE, *args], capture_output=True, text=True, env=env,
+                              timeout=timeout, cwd=self.home)
