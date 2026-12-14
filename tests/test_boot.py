@@ -175,6 +175,14 @@ class Boot(unittest.TestCase):
         self.assertRegex(m, r'since \d{4}-\d\d-\d\d \d\d:\d\d')
         self.assertIn('no change', m)   # the last check, from the log
 
+    def test_stopped_says_since_when_the_watch_is_on_and_since_when_this_run(self):
+        now = time.time()
+        self.w.put_state({'on': True, 'since': now - 7200, 'started': now - 600, 'issues': [], 'pid': None})
+        self.assertEqual(self.w.run('stopped').returncode, 0)
+        m = message(self.w.curl_calls()[0])
+        self.assertIn(f"on since {time.strftime('%Y-%m-%d %H:%M', time.localtime(now - 7200))}", m)
+        self.assertIn(f"this run since {time.strftime('%Y-%m-%d %H:%M', time.localtime(now - 600))}", m)
+
     def test_stopped_after_mate_stop_sends_nothing(self):
         self.start()
         self.w.run('stop')
