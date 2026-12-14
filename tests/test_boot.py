@@ -324,6 +324,13 @@ class Boot(unittest.TestCase):
         time.sleep(0.5)
         self.assertIsNone(p.poll(), 'overdue killed a process that is not mate')
 
+    def test_stop_never_signals_a_process_that_is_not_mate(self):
+        p = self.other_process()
+        self.w.put_state({'on': True, 'since': time.time() - 60, 'issues': [], 'pid': p.pid})
+        self.assertEqual(self.w.run('stop').returncode, 0)
+        time.sleep(0.5)
+        self.assertIsNone(p.poll(), 'mate stop signalled a process that is not mate')
+
     def test_resume_takes_over_where_the_pid_is_another_process(self):
         p = self.other_process()
         self.w.put_state({'on': True, 'since': time.time() - 60, 'issues': [], 'autonomy': 'recommend',
