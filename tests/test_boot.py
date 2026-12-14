@@ -82,6 +82,14 @@ class Boot(unittest.TestCase):
         r = self.w.run('enable', FAKE_SYSTEMD_FAIL='1')
         self.assertEqual(r.returncode, 1)
 
+    def test_enable_where_linger_cannot_be_told_says_so(self):
+        # review 6
+        self.w.write_units()
+        r = self.w.run('enable', FAKE_LINGER_FAIL='1')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn('linger is off', r.stdout)
+        self.assertIn('loginctl show-user', r.stdout)
+
     def test_disable_disables_the_unit_and_the_timer(self):
         self.w.write_units()
         self.w.run('enable', FAKE_LINGER='yes')
@@ -150,11 +158,28 @@ class Boot(unittest.TestCase):
         self.assertFalse(any(x.startswith('Read ') for x in self.w.typed()[typed:]), self.w.typed()[typed:])
         self.assertFalse(any(c[0] in ('new-window', 'new-session') for c in self.w.tmux_calls()[calls:]))
 
-    def test_resume_is_refused_while_another_watcher_runs(self):
+    def test_resume_while_another_watcher_runs_does_nothing_and_is_no_failure(self):
+        # review 1: a watcher of mate start -d runs; the unit started beside it must not fail into "stopped"
         self.start()
+        pid, calls = self.w.state()['pid'], len(self.w.tmux_calls())
         r = self.w.run('start', '--resume')
-        self.assertEqual(r.returncode, 1)
-        self.assertIn('already on', r.stderr)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('already on', r.stdout)
+        self.assertEqual(self.w.state()['pid'], pid)
+        self.assertEqual(len(self.w.tmux_calls()), calls)
+
+    def test_resume_where_the_agent_was_started_but_not_briefed_briefs_it(self):
+        # review 3: the unit killed during start_wait; the next run finds the window, but no brief was typed
+        self.w.put_state({'on': True, 'since': time.time() - 60, 'started': time.time() - 60, 'issues': [],
+                          'autonomy': 'recommend', 'pid': None, 'briefed': False})
+        self.w.set_windows({'work': ['bash', 'mate']})
+        p = self.resume()
+        self.assertTrue(wait_for(lambda: self.w.state().get('last_check')))
+        self.assertIn(f"Read {os.path.join(self.w.home, 'brief.md')} and run it.", self.w.typed())
+        self.assertFalse(any('claude' in x for c in self.w.tmux_calls() for x in c), 'the agent started twice')
+        self.assertTrue(self.w.state()['briefed'])
+        p.send_signal(signal.SIGTERM)
+        p.communicate(timeout=20)
 
     def test_resume_takes_no_other_arguments(self):
         self.assertEqual(self.w.run('start', '--resume', '5').returncode, 2)
@@ -182,6 +207,28 @@ class Boot(unittest.TestCase):
         m = message(self.w.curl_calls()[0])
         self.assertIn(f"on since {time.strftime('%Y-%m-%d %H:%M', time.localtime(now - 7200))}", m)
         self.assertIn(f"this run since {time.strftime('%Y-%m-%d %H:%M', time.localtime(now - 600))}", m)
+
+    def test_stopped_sends_once_until_a_check_is_made_again(self):
+        # review 2: a unit that fails again and again sends one message, not one per failure
+        now = time.time()
+        self.w.put_state({'on': True, 'since': now - 7200, 'started': now - 600, 'tried': now - 900, 'pid': None})
+        self.w.run('stopped')
+        st = self.w.state()
+        st['started'] = now - 60   # restarted by the timer, failed again, no check made
+        self.w.put_state(st)
+        self.w.run('stopped')
+        self.assertEqual(len(self.w.curl_calls()), 1)
+        st['tried'] = now - 30     # a check was made since: a new stop is a new message
+        self.w.put_state(st)
+        self.w.run('stopped')
+        self.assertEqual(len(self.w.curl_calls()), 2)
+
+    def test_stopped_sends_again_where_the_push_failed(self):
+        # review 5
+        self.w.put_state({'on': True, 'since': time.time() - 7200, 'pid': None})
+        self.assertEqual(self.w.run('stopped', FAKE_CURL_FAIL='1').returncode, 1)
+        self.assertEqual(self.w.run('stopped').returncode, 0)
+        self.assertEqual(len(self.w.curl_calls()), 2)
 
     def test_stopped_after_mate_stop_sends_nothing(self):
         self.start()
@@ -224,6 +271,41 @@ class Boot(unittest.TestCase):
         (call,) = self.w.curl_calls()
         self.assertIn(HOST, title(call))
         self.assertIn('missed', title(call))
+        self.assertIn(['--user', 'restart', 'first-mate.service'], self.w.systemd_calls())
+
+    def test_overdue_sends_one_message_across_restarts_that_make_no_check(self):
+        # review 2: each restart is a new run, but the checks missed are the same
+        self.overdue_state(20 * 60)
+        self.w.run('overdue', 'first-mate.service')
+        st = self.w.state()
+        st['started'] = time.time() - 14 * 60
+        self.w.put_state(st)
+        self.w.run('overdue', 'first-mate.service')
+        self.assertEqual(len(self.w.curl_calls()), 1)
+        self.assertEqual(self.w.systemd_calls().count(['--user', 'restart', 'first-mate.service']), 2)
+
+    def test_overdue_sends_again_where_the_push_failed(self):
+        # review 5
+        self.overdue_state(13 * 60)
+        self.assertEqual(self.w.run('overdue', 'first-mate.service', FAKE_CURL_FAIL='1').returncode, 1)
+        self.assertEqual(self.w.run('overdue', 'first-mate.service').returncode, 0)
+        self.assertEqual(len(self.w.curl_calls()), 2)
+
+    def test_overdue_ends_a_held_watcher_the_unit_did_not_start(self):
+        # review 1: a watcher of mate start -d held with kill -STOP: the restart alone would leave it holding the watch
+        self.start()
+        self.assertTrue(wait_for(lambda: self.w.state().get('last_check')))
+        st = self.w.state()
+        pid = st['pid']
+        os.kill(pid, signal.SIGSTOP)
+        ago = time.time() - 13 * 60
+        st.update(last_check=ago, tried=ago, started=ago)
+        self.w.put_state(st)
+        r = self.w.run('overdue', 'first-mate.service')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(wait_for(lambda: not alive(pid)), 'the held watcher is still there')
+        self.assertTrue(self.w.state()['on'])
+        self.assertEqual(len(self.w.curl_calls()), 1)
         self.assertIn(['--user', 'restart', 'first-mate.service'], self.w.systemd_calls())
 
     def test_overdue_is_quiet_while_the_checks_are_on_time(self):

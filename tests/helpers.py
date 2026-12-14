@@ -83,6 +83,7 @@ class World:
         if isinstance(pid, int) and pid > 1:
             try:
                 os.kill(pid, 15)
+                os.kill(pid, 18)   # SIGCONT: a watcher held with SIGSTOP ends too
             except OSError:
                 pass
         shutil.rmtree(self.home, ignore_errors=True)

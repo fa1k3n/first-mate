@@ -24,8 +24,8 @@ class Install(unittest.TestCase):
 
     def install(self, *args, **extra):
         env = {k: v for k, v in os.environ.items() if not k.startswith('XDG_') and k != 'TMUX'}
-        env.update(HOME=self.home, PATH=FAKES + os.pathsep + os.environ.get('PATH', ''), FAKE_SYSTEMD=self.systemd,
-                   **extra)
+        env.update(HOME=self.home, PATH=FAKES + os.pathsep + os.environ.get('PATH', ''), FAKE_SYSTEMD=self.systemd)
+        env.update(extra)
         return subprocess.run(['bash', INSTALL, *args], capture_output=True, text=True, env=env, timeout=30)
 
     def test_installs_mate_and_links_the_skill(self):
@@ -78,12 +78,15 @@ class Install(unittest.TestCase):
         s = self.unit('first-mate.service')
         self.assertIn(f'ExecStart={mate} start --resume', s)
         for line in ('Restart=on-failure', 'OnFailure=first-mate-stopped.service', 'KillMode=process',
-                     'RestartForceExitStatus=143', 'SuccessExitStatus=143', 'WantedBy=default.target'):
+                     'RestartForceExitStatus=143', 'SuccessExitStatus=143', 'WantedBy=default.target',
+                     'StartLimitIntervalSec=600', 'StartLimitBurst=5', 'WorkingDirectory=%h',
+                     f'Environment="PATH={FAKES}'):
             self.assertIn(line, s)
         self.assertIn(f'ExecStart={mate} stopped', self.unit('first-mate-stopped.service'))
         self.assertIn(f'ExecStart={mate} overdue first-mate.service', self.unit('first-mate-check.service'))
         t = self.unit('first-mate-check.timer')
-        self.assertIn('OnUnitActiveSec=', t)
+        self.assertIn('OnUnitActiveSec=2min', t)
+        self.assertIn('OnBootSec=5min', t)
         self.assertIn('WantedBy=timers.target', t)
         self.assertFalse(os.path.exists(self.systemd + '.log'), 'install.sh called systemctl')
         self.assertFalse(os.path.exists(os.path.join(self.units, 'default.target.wants')))
@@ -108,6 +111,30 @@ class Install(unittest.TestCase):
         self.assertIn(foreign, r.stderr)
         self.assertNotIn('an old line', self.unit('first-mate.service'))
         self.assertEqual(self.unit('first-mate-check.timer'), '[Timer]\nOnCalendar=daily\n')
+
+
+    def test_no_units_where_mate_is_not_linked(self):
+        # review 7: the units would run a foreign ~/.local/bin/mate at boot
+        os.makedirs(os.path.dirname(self.bin))
+        with open(self.bin, 'w') as f:
+            f.write('#!/bin/sh\n')
+        r = self.install()
+        self.assertEqual(r.returncode, 1)
+        self.assertFalse(os.path.exists(self.units))
+
+    def test_no_units_where_the_home_folder_cannot_be_written_in_a_unit(self):
+        # review 7: ExecStart would split a home folder with a space
+        home = os.path.join(self.home, 'a home')
+        os.makedirs(home)
+        r = self.install(HOME=home)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn('unit', r.stderr)
+        self.assertFalse(os.path.exists(os.path.join(home, '.config', 'systemd')))
+
+    def test_no_units_where_path_has_a_quote_or_a_backslash(self):
+        r = self.install(PATH=FAKES + os.pathsep + '/usr/bin:/bin:/a"b')
+        self.assertEqual(r.returncode, 1)
+        self.assertFalse(os.path.exists(self.units))
 
 
 if __name__ == '__main__':

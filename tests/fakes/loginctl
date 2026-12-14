@@ -4,6 +4,9 @@ import os
 import sys
 
 a = sys.argv[1:]
+if os.environ.get('FAKE_LINGER_FAIL'):
+    print('Failed to connect to bus', file=sys.stderr)
+    sys.exit(1)
 if a[:1] == ['show-user']:
     print(os.environ.get('FAKE_LINGER', 'no') if '--value' in a else f"Linger={os.environ.get('FAKE_LINGER', 'no')}")
     sys.exit(0)
