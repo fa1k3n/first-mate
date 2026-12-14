@@ -31,7 +31,7 @@ git clone <this repository> && cd first-mate
 ./install.sh --skills <folder>    # another agent's folder of skills
 ```
 
-Both are links to the checkout, so a `git pull` updates them. Where both links are made, `install.sh` also writes the systemd user units of `mate enable` (below) into `~/.config/systemd/user` (or under `$XDG_CONFIG_HOME`), with the `PATH` it is run with, and enables none of them; it refuses a home folder or a `PATH` that a unit cannot hold (a space, a quote, a backslash). It can be run again; it never replaces a file that is not its own link or unit.
+Both are links to the checkout, so a `git pull` updates them. Where both links are made, `install.sh` also writes the systemd user units of `mate enable` (below) into `~/.config/systemd/user` (or under `$XDG_CONFIG_HOME`), with the `PATH` it is run with, and enables none of them; it writes none where a link was refused, where the home folder has a space, a quote, a backslash or a `$`, or where `PATH` has a quote or a backslash, which a unit cannot hold. It can be run again; it never replaces a file that is not its own link or unit.
 
 ## Settings
 

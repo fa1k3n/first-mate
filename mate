@@ -419,11 +419,23 @@ def alive(pid):
         return True
 
 
+def is_mate(pid):
+    """The process runs this mate (start or watch): a number left in the state may have gone to another process."""
+    try:
+        with open(f'/proc/{pid}/cmdline', 'rb') as f:
+            args = [x.decode('utf-8', 'replace') for x in f.read().split(b'\0')]
+    except OSError:
+        return True   # no /proc to tell by: as before, the process being there
+    me = os.path.basename(os.path.abspath(__file__))
+    return any(os.path.basename(x) == me and args[i + 1:i + 2] in (['start'], ['watch'])
+               for i, x in enumerate(args))
+
+
 def watcher_alive(st):
-    """The state's watcher runs: its process is there, and it is of this boot (after a reboot the number may be
-    another process's)."""
+    """The state's watcher runs: its process is there, it is of this boot, and it runs mate (after a reboot, or an
+    end that left the number behind, the number may be another process's)."""
     b = st.get('boot')
-    return alive(st.get('pid')) and (not b or b == boot_id())
+    return alive(st.get('pid')) and (not b or b == boot_id()) and is_mate(st['pid'])
 
 
 # ---- what the forge says ----
@@ -756,7 +768,7 @@ def stop_now(settings, me=None):
         st.update(on=False, until=time.time(), pid=None)
         save(st)
     log('stop: the watch is off')
-    if pid != me and alive(pid):
+    if pid != me and alive(pid) and is_mate(pid):
         try:
             os.kill(pid, signal.SIGTERM)
         except OSError:
