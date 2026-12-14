@@ -67,11 +67,14 @@ class World:
                 f.write('the brief\n')
         self.gh_table = os.path.join(self.home, 'gh.json')
         self.curl = os.path.join(self.home, 'curl.log')
+        self.systemd = os.path.join(self.home, 'systemd-enabled')
+        self.units = os.path.join(self.home, '.config', 'systemd', 'user')
         self.set_gh({})
         self.set_windows({'work': ['bash']})
         self.env = {k: v for k, v in os.environ.items() if not k.startswith(('XDG_', 'FAKE_'))}
         self.env.update(HOME=self.home, PATH=FAKES + os.pathsep + os.environ.get('PATH', ''),
-                        FAKE_TMUX_DIR=self.tmux, FAKE_GH=self.gh_table, FAKE_CURL=self.curl)
+                        FAKE_TMUX_DIR=self.tmux, FAKE_GH=self.gh_table, FAKE_CURL=self.curl,
+                        FAKE_SYSTEMD=self.systemd)
 
     def close(self):
         st = self.state()
@@ -112,6 +115,33 @@ class World:
                 return [json.loads(x) for x in f]
         except OSError:
             return []
+
+    def systemd_calls(self):
+        try:
+            with open(self.systemd + '.log') as f:
+                return [json.loads(x) for x in f]
+        except OSError:
+            return []
+
+    def write_units(self):
+        """The unit files, as install.sh writes them, but empty: mate enable looks only for their being there."""
+        os.makedirs(self.units, exist_ok=True)
+        for u in ('first-mate.service', 'first-mate-stopped.service', 'first-mate-check.service',
+                  'first-mate-check.timer'):
+            with open(os.path.join(self.units, u), 'w') as f:
+                f.write('# Written by first-mate install.sh\n')
+
+    def log(self):
+        try:
+            with open(os.path.join(self.home, '.local', 'state', 'first-mate', 'log')) as f:
+                return f.read()
+        except OSError:
+            return ''
+
+    def put_state(self, st):
+        os.makedirs(os.path.dirname(self.state_path()), exist_ok=True)
+        with open(self.state_path(), 'w') as f:
+            json.dump(st, f)
 
     def state_path(self):
         return os.path.join(self.home, '.local', 'state', 'first-mate', 'state.json')
