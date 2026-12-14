@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <title>First Mate</title>
+  <rect width="256" height="256" rx="56" fill="#0f172a"/>
+  <rect x="6" y="6" width="244" height="244" rx="50" fill="none" stroke="#1e293b" stroke-width="4"/>
+  <!-- the helm, kept while the captain is away: a ship's wheel, eight spokes with their handles -->
+  <line x1="146.5" y1="135.7" x2="205.6" y2="160.1" stroke="#38bdf8" stroke-width="10" stroke-linecap="round"/>
+  <circle cx="213.0" cy="163.2" r="9" fill="#38bdf8"/>
+  <line x1="135.7" y1="146.5" x2="160.1" y2="205.6" stroke="#38bdf8" stroke-width="10" stroke-linecap="round"/>
+  <circle cx="163.2" cy="213.0" r="9" fill="#38bdf8"/>
+  <line x1="120.3" y1="146.5" x2="95.9" y2="205.6" stroke="#38bdf8" stroke-width="10" stroke-linecap="round"/>
+  <circle cx="92.8" cy="213.0" r="9" fill="#38bdf8"/>
+  <line x1="109.5" y1="135.7" x2="50.4" y2="160.1" stroke="#38bdf8" stroke-width="10" stroke-linecap="round"/>
+  <circle cx="43.0" cy="163.2" r="9" fill="#38bdf8"/>
+  <line x1="109.5" y1="120.3" x2="50.4" y2="95.9" stroke="#38bdf8" stroke-width="10" stroke-linecap="round"/>
+  <circle cx="43.0" cy="92.8" r="9" fill="#38bdf8"/>
+  <line x1="120.3" y1="109.5" x2="95.9" y2="50.4" stroke="#38bdf8" stroke-width="10" stroke-linecap="round"/>
+  <circle cx="92.8" cy="43.0" r="9" fill="#38bdf8"/>
+  <line x1="135.7" y1="109.5" x2="160.1" y2="50.4" stroke="#38bdf8" stroke-width="10" stroke-linecap="round"/>
+  <circle cx="163.2" cy="43.0" r="9" fill="#38bdf8"/>
+  <line x1="146.5" y1="120.3" x2="205.6" y2="95.9" stroke="#38bdf8" stroke-width="10" stroke-linecap="round"/>
+  <circle cx="213.0" cy="92.8" r="9" fill="#38bdf8"/>
+  <circle cx="128" cy="128" r="58" fill="none" stroke="#38bdf8" stroke-width="12"/>
+  <circle cx="128" cy="128" r="22" fill="#0f172a" stroke="#38bdf8" stroke-width="10"/>
+  <!-- the night watch: a moon over the helm -->
+  <circle cx="204" cy="52" r="24" fill="#f59e0b"/>
+  <circle cx="216" cy="44" r="21" fill="#0f172a"/>
+  <circle cx="128" cy="128" r="7" fill="#f59e0b"/>
+</svg>
