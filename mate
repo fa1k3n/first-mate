@@ -380,7 +380,7 @@ def begin(st, issues, now, settings, every=None, autonomy=None):
     """The state of a watch that starts now. every: the interval of this start, over the setting."""
     new = {'on': True, 'since': now, 'started': now, 'boot': boot_id(), 'issues': list(issues),
            'autonomy': autonomy or settings['autonomy'], 'pid': None, 'last_check': None, 'result': None,
-           'seen': None, 'last': None}
+           'seen': None, 'last': None, 'briefed': False}
     if every is not None:
         new['every'] = every
     return new
@@ -814,6 +814,8 @@ def cmd_start(settings, args):
         try:
             return resume_watch(settings)
         except Ended:
+            if not load().get('on'):   # mate stop meanwhile
+                return 0
             log('ended by a signal while resuming; the watch stays on')
             return SIGNALLED
     detach, every, level, issues = False, None, None, []
@@ -896,11 +898,27 @@ def start_watch(settings, detach, every, level, issues):
 
 def start_agent(settings):
     """The agent started in the window, and the brief typed to it after start_wait."""
+    mark(briefed=False)
+    tmux('send-keys', '-t', target(settings), ' '.join(shlex.quote(x) for x in settings['agent']), 'Enter')
+    brief(settings)
+
+
+def brief(settings):
+    """The brief typed to the agent after start_wait; the state then says it was briefed."""
     w = target(settings)
-    tmux('send-keys', '-t', w, ' '.join(shlex.quote(x) for x in settings['agent']), 'Enter')
     time.sleep(settings['start_wait'])
     tmux('send-keys', '-t', w, '-l', f"Read {settings['brief']} and run it.")
     tmux('send-keys', '-t', w, 'Enter')
+    mark(briefed=True)
+
+
+def mark(**kw):
+    """Fields written into the state of a watch that is on."""
+    with Lock():
+        st = load()
+        if st.get('on'):
+            st.update(kw)
+            save(st)
 
 
 def resume_watch(settings):
@@ -914,13 +932,17 @@ def resume_watch(settings):
             print('First Mate: off; nothing to resume (mate start starts it)')
             return 0
         if watcher_alive(st) and st.get('pid') != me:
-            say(f"start: the First Mate is already on, since {when(st['since'])}, its watcher pid {st['pid']}")
-            return 1
+            # no failure: the unit would end in a message that it stopped, while this watcher holds the watch
+            print(f"First Mate: already on, since {when(st['since'])}, its watcher pid {st['pid']}; nothing to do")
+            return 0
         st.update(pid=me, started=time.time(), boot=boot_id())
         save(st)
     awaited = ', '.join(issue_key(i, settings) for i in st.get('issues') or []) or 'none'
     if window_there(settings):
         log(f'resume: the window is there; watching; issues awaited: {awaited}')
+        if st.get('briefed') is False:   # the last run ended between the agent and its brief
+            log('resume: the agent was not briefed; briefing it')
+            brief(settings)
     else:
         log(f"resume: issues awaited: {awaited}; autonomy {st.get('autonomy')}; opening the window")
         if not open_window(settings):
@@ -1064,8 +1086,12 @@ def cmd_enable():
             return 1
     print(f'First Mate: starts at boot, as it last ran: on with its issues and autonomy, or not at all after mate '
           f'stop ({UNIT}; {TIMER} looks for missed checks)')
-    if linger() is not True:
+    on = linger()
+    if on is False:
         print(linger_line())
+    elif on is None:
+        print(f'linger could not be told: see loginctl show-user {user()} --property=Linger; the units start with '
+              f'no login only where it is yes')
     return 0
 
 
@@ -1086,17 +1112,39 @@ def cmd_stopped(settings):
         print('First Mate: off; nothing to say')
         return 0
     log('the unit failed: the watcher is not running')
+    key = repr((st.get('since'), last_tried(st)))   # a unit that fails again with no check made between: said
+    if said('stopped') == key:
+        return 0
     ok, why = push(settings, f'First Mate stopped on {host()}',
                    stopped_message(st, 'The First Mate stopped, and its restarts are spent.'), '')
     if not ok:
         say(f'stopped: {why}')
         return 1
+    say_once('stopped', key)
     return 0
+
+
+def said(name):
+    """The key of the last message of this kind that was sent (a file of the state folder, with no lock)."""
+    try:
+        with open(os.path.join(state_dir(), name)) as f:
+            return f.read().strip()
+    except OSError:
+        return ''
+
+
+def say_once(name, key):
+    try:
+        with open(os.path.join(state_dir(), name), 'w') as f:
+            f.write(key)
+    except OSError:
+        pass
 
 
 def cmd_overdue(settings, unit):
     """The timer: where the watch is on and no check was tried for MISSED intervals (counted from the start of this
-    run at the earliest), one push for this run and a restart of the unit. No lock: a held watcher may hold it."""
+    run at the earliest), one push for the checks missed, the watcher ended (it may be one the unit did not start)
+    and a restart of the unit. No lock: a held watcher may hold it."""
     st = load()
     if not st.get('on'):
         return 0
@@ -1104,27 +1152,28 @@ def cmd_overdue(settings, unit):
     base = max(last_tried(st), st.get('started') or st.get('since') or 0)
     if now - base <= MISSED * n * 60:
         return 0
-    marker = os.path.join(state_dir(), 'overdue')
-    try:
-        with open(marker) as f:
-            said = f.read().strip()
-    except OSError:
-        said = ''
-    rc = 0
-    if said != repr(base):
-        last = last_tried(st)
+    rc, last = 0, last_tried(st)
+    key = repr((st.get('since'), last))   # the same checks missed across restarts: one message
+    if said('overdue') != key:
         ok, why = push(settings, f'First Mate missed its checks on {host()}', stopped_message(
             st, f"No check since {when(last) if last else 'its start'}, more than {MISSED} intervals of {n} "
                 f"minutes; it is restarted."), '')
-        if not ok:
+        if ok:
+            say_once('overdue', key)
+        else:
             say(f'overdue: {why}')
             rc = 1
+    log(f'overdue: no check for {int((now - base) // 60)} minutes; restarting {unit}')
+    pid = st.get('pid')
+    if watcher_alive(st):
+        # it hangs: SIGKILL, as it may not take a signal, and as a SIGTERM would end the watch of a mate start -d
         try:
-            with open(marker, 'w') as f:
-                f.write(repr(base))
+            os.kill(pid, signal.SIGKILL)
         except OSError:
             pass
-    log(f'overdue: no check for {int((now - base) // 60)} minutes; restarting {unit}')
+        end = time.time() + 10
+        while alive(pid) and time.time() < end:
+            time.sleep(0.2)
     r = systemctl('restart', unit)
     if r.returncode != 0:
         say(f"overdue: systemctl --user restart {unit}: {(r.stderr.strip().splitlines() or ['failed'])[-1]}")

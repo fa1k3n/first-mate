@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 MATE = os.path.join(ROOT, 'mate')
@@ -86,6 +87,16 @@ class World:
                 os.kill(pid, 18)   # SIGCONT: a watcher held with SIGSTOP ends too
             except OSError:
                 pass
+            # its stop writes into the home: removed before it ends, the home would come back
+            end = time.time() + 10
+            while time.time() < end and os.path.exists(f'/proc/{pid}'):
+                try:
+                    with open(f'/proc/{pid}/stat') as f:
+                        if f.read().rsplit(')', 1)[-1].split()[0] == 'Z':
+                            break
+                except OSError:
+                    break
+                time.sleep(0.05)
         shutil.rmtree(self.home, ignore_errors=True)
 
     def set_gh(self, table):

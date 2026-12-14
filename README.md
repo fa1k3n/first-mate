@@ -31,7 +31,7 @@ git clone <this repository> && cd first-mate
 ./install.sh --skills <folder>    # another agent's folder of skills
 ```
 
-Both are links to the checkout, so a `git pull` updates them. `install.sh` also writes the systemd user units of `mate enable` (below) into `~/.config/systemd/user` (or under `$XDG_CONFIG_HOME`), with the `PATH` it is run with, and enables none of them. It can be run again; it never replaces a file that is not its own link or unit.
+Both are links to the checkout, so a `git pull` updates them. Where both links are made, `install.sh` also writes the systemd user units of `mate enable` (below) into `~/.config/systemd/user` (or under `$XDG_CONFIG_HOME`), with the `PATH` it is run with, and enables none of them; it refuses a home folder or a `PATH` that a unit cannot hold (a space, a quote, a backslash). It can be run again; it never replaces a file that is not its own link or unit.
 
 ## Settings
 
@@ -80,7 +80,8 @@ On a machine with no Bosun (on one with it, it can run as a long-running job of 
 
 - `first-mate.service` runs `mate start --resume`. Where the watch is on, that goes on with its issues, autonomy, interval and since; where the window `mate` is gone, it opens it, starts the agent and types the brief, and where it is there it only watches. After `mate stop` (the watch off), it starts nothing. A signal ends the watcher but not the watch (exit 143), so a shutdown is not a `mate stop`; a watcher killed by anything but systemd is restarted (`Restart=on-failure`, 5 starts in 10 minutes).
 - Where the restarts are spent, `OnFailure=` runs `first-mate-stopped.service`: one push, naming the host, since when it ran and the last lines of its log, `~/.local/state/first-mate/log`. Where the window `mate` is gone, the watcher pushes the same.
-- `first-mate-check.timer` looks every 2 minutes: where no check was tried for three intervals while the watch is on, it pushes once and restarts the service. A Mate that hangs is caught as well as one that ends.
+- `first-mate-check.timer` looks every 2 minutes: where no check was tried for three intervals while the watch is on, it pushes once for those missed checks, ends the watcher that hangs (the unit's, or one of `mate start -d`) and restarts the service. A Mate that hangs is caught as well as one that ends.
+- Where another watcher holds the watch (one of `mate start` run by hand), `mate start --resume` leaves it and ends with 0. A failed push is sent again at the next pass; a unit that fails again with no check made between sends nothing more.
 
 For it to start with nobody logged in, the user needs linger: `loginctl enable-linger <user>`. `mate enable` says so where it is off. `mate enable` takes effect at the next boot; before that, `systemctl --user start first-mate` takes over a watch that is on and whose watcher is gone. Until #3, the window at boot opens in the home folder, where the agent may ask to be trusted.
 

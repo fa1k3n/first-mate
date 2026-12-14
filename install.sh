@@ -58,6 +58,15 @@ path=$(printf '%s' "${PATH:-/usr/local/bin:/usr/bin:/bin}" | sed 's/%/%%/g')
 rc=0
 link "$here/mate" "$HOME/.local/bin/mate" || rc=1
 link "$here/skill" "$skills/first-mate" || rc=1
+# no units where mate is not this checkout's link: they would run another file at boot
+[ "$rc" = 0 ] || { echo "install.sh: no units written" >&2; exit 1; }
+# what systemd would split or read otherwise in ExecStart= and Environment=: refused rather than quoted
+case $HOME in
+  *[[:space:]\\\"\'\$]*) echo "install.sh: the home folder has a space, a quote, a backslash or a \$, which a unit cannot hold; no units written" >&2; exit 1 ;;
+esac
+case ${PATH:-} in
+  *[\\\"]*) echo "install.sh: PATH has a quote or a backslash, which a unit cannot hold; no units written" >&2; exit 1 ;;
+esac
 
 unit first-mate.service <<EOF_UNIT || rc=1
 [Unit]
