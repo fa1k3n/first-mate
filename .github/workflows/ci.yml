@@ -17,12 +17,14 @@ jobs:
 
   test:
     runs-on: ubuntu-latest
-    strategy:
-      matrix:
-        python: ['3.9', '3.x']
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: ${{ matrix.python }}
-      - run: python3 -m unittest discover -s tests -v
+      - run: python3 --version && python3 -m unittest discover -s tests -v
+
+  # the oldest Python mate runs on
+  test-python-3-9:
+    runs-on: ubuntu-latest
+    container: python:3.9-slim
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 --version && python3 -m unittest discover -s tests -v
