@@ -308,6 +308,32 @@ class Boot(unittest.TestCase):
         self.assertEqual(len(self.w.curl_calls()), 1)
         self.assertIn(['--user', 'restart', 'first-mate.service'], self.w.systemd_calls())
 
+    def other_process(self):
+        p = subprocess.Popen(['sleep', '60'])
+        self.procs.append(p)
+        return p
+
+    def test_overdue_never_kills_a_process_that_is_not_mate(self):
+        # second review A: the watcher died uncleanly and its pid went to another process
+        p = self.other_process()
+        self.overdue_state(13 * 60)
+        st = self.w.state()
+        st.update(pid=p.pid, boot=None)
+        self.w.put_state(st)
+        self.w.run('overdue', 'first-mate.service')
+        time.sleep(0.5)
+        self.assertIsNone(p.poll(), 'overdue killed a process that is not mate')
+
+    def test_resume_takes_over_where_the_pid_is_another_process(self):
+        p = self.other_process()
+        self.w.put_state({'on': True, 'since': time.time() - 60, 'issues': [], 'autonomy': 'recommend',
+                          'pid': p.pid, 'briefed': True})
+        self.w.set_windows({'work': ['bash', 'mate']})
+        r = self.resume()
+        self.assertTrue(wait_for(lambda: self.w.state().get('pid') == r.pid), self.w.state())
+        r.send_signal(signal.SIGTERM)
+        r.communicate(timeout=20)
+
     def test_overdue_is_quiet_while_the_checks_are_on_time(self):
         self.overdue_state(5 * 60)
         r = self.w.run('overdue', 'first-mate.service')
