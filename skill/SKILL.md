@@ -25,6 +25,7 @@ The ntfy topic is a secret. Never print it, never read the settings file to find
 - `mate check`: look now; the changes are typed into your window.
 - `mate notify "<title>" "<message>" "<url>"`: one push to the person's phone.
 - `mate stop`: ends the watcher, sends you `/exit` and closes the window. Write your report before.
+- `mate enable` / `mate disable`: the person's choice whether it starts at boot, as it last ran. Never run them yourself. After a reboot you are started again by `mate start --resume` with the same brief: read `mate status` and go on.
 
 ## Start
 

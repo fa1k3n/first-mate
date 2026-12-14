@@ -19,8 +19,16 @@ Commands (exit status: 0 done, 1 refused or not holding, 2 used wrongly or not s
   mate stop
   mate status
   mate check
+  mate start --resume   the watch as it last ran, where it is on: the systemd unit runs it at boot
+  mate enable | mate disable
   mate notify <title> <message> <url>
   mate watch            the watcher alone; mate start -d runs it
+  mate stopped          the push that it stopped: the unit's OnFailure= runs it
+  mate overdue <unit>   the push that it misses its checks, and a restart of the unit: the timer runs it
+
+At boot (mate enable): install.sh writes the user units first-mate.service, which runs mate start --resume,
+first-mate-stopped.service, its OnFailure=, and first-mate-check.timer with its first-mate-check.service. Under
+--resume a signal ends the watcher with 143 and leaves the watch on, so that a shutdown is not a mate stop.
 
 Python 3.9 or later, standard library only.
 """
@@ -29,8 +37,10 @@ import fcntl
 import json
 import os
 import re
+import pwd
 import shlex
 import signal
+import socket
 import subprocess
 import sys
 import time
@@ -41,6 +51,13 @@ EARLY = 30            # a check this much before its time is on time
 LOOK_BACK = 7 * 86400  # how far before the start the bot's [decide] comments are looked for
 RED = {'FAILURE', 'ERROR', 'CANCELLED', 'TIMED_OUT', 'ACTION_REQUIRED', 'STARTUP_FAILURE'}
 GREEN = {'SUCCESS', 'NEUTRAL', 'SKIPPED'}
+UNIT = 'first-mate.service'
+TIMER = 'first-mate-check.timer'
+UNITS = (UNIT, 'first-mate-stopped.service', 'first-mate-check.service', TIMER)
+SIGNALLED = 143       # the exit of a watcher under --resume ended by a signal: the watch stays on
+MISSED = 3            # intervals without a check before it is said and the unit restarted
+LOG_KEEP = 200        # lines of the log kept
+LOG_SAID = 5          # lines of the log a message quotes
 
 # What the agent may do without asking: each level, what it does, and a short form for mate status.
 LEVELS = (
@@ -58,8 +75,9 @@ LEVELS = (
 LEVEL_NAMES = tuple(x[0] for x in LEVELS)
 NEVER = 'At every level, never: merging, signing, accepting a plan, deleting, changing a JSON format, installing.'
 
-USAGE = ('usage: mate start [-d] [--every <minutes>] [--autonomy <level>] [<issue>...]\n'
-         '       mate stop | mate status | mate check | mate notify <title> <message> <url>')
+USAGE = ('usage: mate start [-d] [--every <minutes>] [--autonomy <level>] [<issue>...] | mate start --resume\n'
+         '       mate stop | mate status | mate check | mate enable | mate disable\n'
+         '       mate notify <title> <message> <url>')
 
 
 class SettingsError(Exception):
@@ -303,6 +321,40 @@ def save(st):
     os.replace(tmp, state_path())
 
 
+def log(msg):
+    """One line of the log, with its time; the log keeps its last LOG_KEEP lines. Never a value of the settings."""
+    path = os.path.join(state_dir(), 'log')
+    try:
+        os.makedirs(state_dir(), mode=0o700, exist_ok=True)
+        with open(path, 'a', encoding='utf-8') as f:
+            f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {' '.join(str(msg).split())}\n")
+        with open(path, encoding='utf-8') as f:
+            lines = f.readlines()
+        if len(lines) > 2 * LOG_KEEP:
+            tmp = f'{path}.{os.getpid()}.tmp'
+            with open(tmp, 'w', encoding='utf-8') as f:
+                f.writelines(lines[-LOG_KEEP:])
+            os.replace(tmp, path)
+    except OSError:
+        pass
+
+
+def log_tail(n=LOG_SAID):
+    try:
+        with open(os.path.join(state_dir(), 'log'), encoding='utf-8') as f:
+            return [x.rstrip('\n') for x in f.readlines()[-n:]]
+    except OSError:
+        return []
+
+
+def boot_id():
+    try:
+        with open('/proc/sys/kernel/random/boot_id') as f:
+            return f.read().strip()
+    except OSError:
+        return None
+
+
 class Lock:
     """One writer of the state at a time: the watcher, and the commands."""
 
@@ -326,8 +378,9 @@ def issue_key(issue, settings):
 
 def begin(st, issues, now, settings, every=None, autonomy=None):
     """The state of a watch that starts now. every: the interval of this start, over the setting."""
-    new = {'on': True, 'since': now, 'issues': list(issues), 'autonomy': autonomy or settings['autonomy'],
-           'pid': None, 'last_check': None, 'result': None, 'seen': None, 'last': None}
+    new = {'on': True, 'since': now, 'started': now, 'boot': boot_id(), 'issues': list(issues),
+           'autonomy': autonomy or settings['autonomy'], 'pid': None, 'last_check': None, 'result': None,
+           'seen': None, 'last': None}
     if every is not None:
         new['every'] = every
     return new
@@ -364,6 +417,13 @@ def alive(pid):
             return f.read().rsplit(')', 1)[-1].split()[0] != 'Z'
     except (OSError, IndexError):
         return True
+
+
+def watcher_alive(st):
+    """The state's watcher runs: its process is there, and it is of this boot (after a reboot the number may be
+    another process's)."""
+    b = st.get('boot')
+    return alive(st.get('pid')) and (not b or b == boot_id())
 
 
 # ---- what the forge says ----
@@ -552,11 +612,27 @@ def push(settings, title, message, url):
     return True, ''
 
 
+def host():
+    return socket.gethostname()
+
+
+def stopped_message(st, why):
+    """What a message that it stopped says: why, the host, since when it ran, and the last lines of its log."""
+    started = st.get('started') or st.get('since')
+    lines = log_tail()
+    return (f"{why} On {host()}, running since {when(started) if started else 'unknown'}."
+            + ('\nLast lines of its log:\n' + '\n'.join(lines) if lines else ''))
+
+
 # ---- tmux ----
 
 def tmux(*args):
+    """tmux on mate's own server, the one of its socket (TMUX_TMPDIR, the default one): the server the unit finds at
+    boot. Never the one $TMUX names, which tmux takes first, as when mate is run from a window of another server.
+    mate closes its own window alone: never a session, never a server."""
+    env = {k: v for k, v in os.environ.items() if k != 'TMUX'}
     try:
-        return subprocess.run(['tmux', *args], capture_output=True, text=True, timeout=10)
+        return subprocess.run(['tmux', *args], capture_output=True, text=True, timeout=10, env=env)
     except (OSError, subprocess.TimeoutExpired):
         return subprocess.CompletedProcess(args, 1, '', '')
 
@@ -619,6 +695,7 @@ def check(settings, window, now):
         except GhError as e:
             st['result'] = f'failed: {e}'
             save(st)
+            log(f"check: {st['result']}")
             return []
         st['last_check'] = now
         lines = changes(st.get('seen'), snap, settings)
@@ -630,8 +707,8 @@ def check(settings, window, now):
         st['ready'] = now_ready
         if not window:
             if not st.get('gone_pushed'):   # once, until the window is back
-                pushes.append(('First Mate: window gone', f'The window {WINDOW} is not there; changes wait for it.',
-                               ''))
+                pushes.append(('First Mate: window gone',
+                               stopped_message(st, f'The window {WINDOW} is not there; changes wait for it.'), ''))
                 st['gone_pushed'] = True
             st['result'] = f'the window {WINDOW} is not there: nothing sent' + (
                 f' ({len(lines)} waiting)' if lines else '')
@@ -652,6 +729,7 @@ def check(settings, window, now):
         if failed:
             st['result'] += f'; {failed[-1]}'
         save(st)
+        log(f"check: {st['result']}")
         return lines if window else []
 
 
@@ -674,6 +752,7 @@ def stop_now(settings, me=None):
         pid = st.get('pid')
         st.update(on=False, until=time.time(), pid=None)
         save(st)
+    log('stop: the watch is off')
     if pid != me and alive(pid):
         try:
             os.kill(pid, signal.SIGTERM)
@@ -692,16 +771,17 @@ def on_signals():
         signal.signal(sig, _ended)
 
 
-def watch(settings):
+def watch(settings, keep=False):
     """The watcher: a check at each interval while the watch is on and this process is its watcher. A signal ends
-    it, and the watch with it where it still is this one's."""
+    it, and the watch with it where it still is this one's; with keep (under --resume), the watch stays on and the
+    exit is SIGNALLED."""
     me = os.getpid()
     on_signals()
     try:
         with Lock():
             st = load()
             if st.get('on') and st.get('pid') in (None, me):
-                st['pid'] = me
+                st.update(pid=me, boot=boot_id())
                 save(st)
         while True:
             st = load()
@@ -715,11 +795,24 @@ def watch(settings):
     except Ended:
         st = load()
         if st.get('on') and st.get('pid') == me:
+            if keep:
+                log('the watcher ended by a signal; the watch stays on')
+                return SIGNALLED
             stop_now(settings, me)
         return 0
 
 
 def cmd_start(settings, args):
+    if '--resume' in args:
+        if args != ['--resume']:
+            say('start: --resume takes nothing else: the watch goes on as it last ran')
+            return 2
+        on_signals()
+        try:
+            return resume_watch(settings)
+        except Ended:
+            log('ended by a signal while resuming; the watch stays on')
+            return SIGNALLED
     detach, every, level, issues = False, None, None, []
     while args:
         a = args.pop(0)
@@ -765,26 +858,25 @@ def start_watch(settings, detach, every, level, issues):
         return 1
     with Lock():
         st = load()
-        if st.get('on') and alive(st.get('pid')):
+        if st.get('on') and watcher_alive(st):
             say(f"start: the First Mate is already on, since {when(st['since'])} (mate stop first)")
             return 1
         st = begin(st, issues, time.time(), settings, every, level)
         if not detach:
             st['pid'] = os.getpid()
         save(st)
+    awaited = ', '.join(issue_key(i, settings) for i in issues) or 'none'
+    log(f"start: issues awaited: {awaited}; autonomy {st['autonomy']}")
     if not open_window(settings):
         with Lock():
             st = load()
             st.update(on=False, until=time.time(), pid=None)
             save(st)
         say(f"start: no window could be opened in the tmux session {settings['tmux_session']}")
+        log('start: no window could be opened; off')
         return 1
+    start_agent(settings)
     w = target(settings)
-    tmux('send-keys', '-t', w, ' '.join(shlex.quote(x) for x in settings['agent']), 'Enter')
-    time.sleep(settings['start_wait'])
-    tmux('send-keys', '-t', w, '-l', f"Read {settings['brief']} and run it.")
-    tmux('send-keys', '-t', w, 'Enter')
-    awaited = ', '.join(issue_key(i, settings) for i in issues) or 'none'
     if detach:
         p = subprocess.Popen([sys.executable, os.path.abspath(__file__), 'watch'], stdin=subprocess.DEVNULL,
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
@@ -797,6 +889,44 @@ def start_watch(settings, detach, every, level, issues):
         return 0
     print(f'First Mate: on; window {w}; issues awaited: {awaited}; the watcher runs here until mate stop', flush=True)
     return watch(settings)
+
+
+def start_agent(settings):
+    """The agent started in the window, and the brief typed to it after start_wait."""
+    w = target(settings)
+    tmux('send-keys', '-t', w, ' '.join(shlex.quote(x) for x in settings['agent']), 'Enter')
+    time.sleep(settings['start_wait'])
+    tmux('send-keys', '-t', w, '-l', f"Read {settings['brief']} and run it.")
+    tmux('send-keys', '-t', w, 'Enter')
+
+
+def resume_watch(settings):
+    """mate start --resume: where the watch is on, it goes on as it last ran: its issues, autonomy, interval and
+    since. Where the window is gone it is opened and the agent started and briefed; where it is there (the watcher
+    restarted, not the machine), it is only watched. Where the watch is off, nothing starts."""
+    me = os.getpid()
+    with Lock():
+        st = load()
+        if not st.get('on'):
+            print('First Mate: off; nothing to resume (mate start starts it)')
+            return 0
+        if watcher_alive(st) and st.get('pid') != me:
+            say(f"start: the First Mate is already on, since {when(st['since'])}, its watcher pid {st['pid']}")
+            return 1
+        st.update(pid=me, started=time.time(), boot=boot_id())
+        save(st)
+    awaited = ', '.join(issue_key(i, settings) for i in st.get('issues') or []) or 'none'
+    if window_there(settings):
+        log(f'resume: the window is there; watching; issues awaited: {awaited}')
+    else:
+        log(f"resume: issues awaited: {awaited}; autonomy {st.get('autonomy')}; opening the window")
+        if not open_window(settings):
+            say(f"start: no window could be opened in the tmux session {settings['tmux_session']}")
+            log('resume: no window could be opened')
+            return 1
+        start_agent(settings)
+    print(f'First Mate: on again; window {target(settings)}; issues awaited: {awaited}', flush=True)
+    return watch(settings, keep=True)
 
 
 def cmd_stop(settings):
@@ -824,16 +954,50 @@ def level_line(level):
     return f"autonomy: {level} ({next(s for n, _, s in LEVELS if n == level)})"
 
 
+def systemctl(*args):
+    try:
+        return subprocess.run(['systemctl', '--user', *args], capture_output=True, text=True, timeout=120)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return subprocess.CompletedProcess(args, 1, '', type(e).__name__)
+
+
+def user():
+    return pwd.getpwuid(os.getuid()).pw_name
+
+
+def linger():
+    """Whether the user's units run with no login (loginctl enable-linger); None where it cannot be told."""
+    try:
+        r = subprocess.run(['loginctl', 'show-user', user(), '--property=Linger', '--value'], capture_output=True,
+                           text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return r.stdout.strip() == 'yes' if r.returncode == 0 else None
+
+
+def linger_line():
+    return f'linger is off: the units start only when you log in; turn it on with: loginctl enable-linger {user()}'
+
+
+def boot_lines():
+    if systemctl('is-enabled', UNIT).stdout.strip() != 'enabled':
+        return ['starts at boot: no (mate enable)']
+    return ['starts at boot: yes, as it last ran'] + ([f'  {linger_line()}'] if linger() is False else [])
+
+
 def cmd_status(settings):
     st = load()
     if not st.get('on'):
         print('First Mate: off')
         if st.get('until'):
             print(f"last on from {when(st['since'])} to {when(st['until'])}")
+        print('\n'.join(boot_lines()))
         return 1
-    running = alive(st.get('pid'))
+    running = watcher_alive(st)
     if running:
-        print(f"First Mate: running since {when(st['since'])} (watcher pid {st['pid']})")
+        again = st.get('started') or st['since']
+        print(f"First Mate: running since {when(st['since'])} (watcher pid {st['pid']}"
+              + (f', restarted {when(again)})' if again - st['since'] > 1 else ')'))
     else:
         print(f"First Mate: on since {when(st['since'])}, but its watcher is not running (mate stop, then mate start)")
     print(level_line(st.get('autonomy') or settings['autonomy']))
@@ -842,6 +1006,7 @@ def cmd_status(settings):
         if st.get('last_check') else (f"not checked yet: {st['result']}" if st.get('result') else 'not checked yet')
     print(f"checks every {n} minute{'' if n == 1 else 's'}; {last}")
     print(f"window {target(settings)}: {'there' if window_there(settings) else 'gone'}")
+    print('\n'.join(boot_lines()))
     print(f"repositories: {', '.join(settings['repositories'])}")
     print(f"accounts: owner {settings['owner']}, bot {settings['bot']}")
     seen = st.get('seen') or {}
@@ -877,18 +1042,112 @@ def cmd_notify(settings, args):
     return 0
 
 
+def unit_dir():
+    base = os.environ.get('XDG_CONFIG_HOME', '')
+    if not os.path.isabs(base):
+        base = os.path.join(os.path.expanduser('~'), '.config')
+    return os.path.join(base, 'systemd', 'user')
+
+
+def cmd_enable():
+    missing = [u for u in UNITS if not os.path.isfile(os.path.join(unit_dir(), u))]
+    if missing:
+        say(f"enable: {', '.join(missing)} not in {unit_dir()}; run install.sh first")
+        return 2
+    for args in (('daemon-reload',), ('enable', UNIT, TIMER), ('start', TIMER)):
+        r = systemctl(*args)
+        if r.returncode != 0:
+            say(f"enable: systemctl --user {' '.join(args)}: {(r.stderr.strip().splitlines() or ['failed'])[-1]}")
+            return 1
+    print(f'First Mate: starts at boot, as it last ran: on with its issues and autonomy, or not at all after mate '
+          f'stop ({UNIT}; {TIMER} looks for missed checks)')
+    if linger() is not True:
+        print(linger_line())
+    return 0
+
+
+def cmd_disable():
+    for args in (('disable', UNIT, TIMER), ('stop', TIMER)):
+        r = systemctl(*args)
+        if r.returncode != 0:
+            say(f"disable: systemctl --user {' '.join(args)}: {(r.stderr.strip().splitlines() or ['failed'])[-1]}")
+            return 1
+    print('First Mate: does not start at boot; a watch that runs goes on until mate stop')
+    return 0
+
+
+def cmd_stopped(settings):
+    """The unit failed: where the watch is still on, one push that it stopped."""
+    st = load()
+    if not st.get('on'):
+        print('First Mate: off; nothing to say')
+        return 0
+    log('the unit failed: the watcher is not running')
+    ok, why = push(settings, f'First Mate stopped on {host()}',
+                   stopped_message(st, 'The First Mate stopped, and its restarts are spent.'), '')
+    if not ok:
+        say(f'stopped: {why}')
+        return 1
+    return 0
+
+
+def cmd_overdue(settings, unit):
+    """The timer: where the watch is on and no check was tried for MISSED intervals (counted from the start of this
+    run at the earliest), one push for this run and a restart of the unit. No lock: a held watcher may hold it."""
+    st = load()
+    if not st.get('on'):
+        return 0
+    now, n = time.time(), every_of(st, settings)
+    base = max(last_tried(st), st.get('started') or st.get('since') or 0)
+    if now - base <= MISSED * n * 60:
+        return 0
+    marker = os.path.join(state_dir(), 'overdue')
+    try:
+        with open(marker) as f:
+            said = f.read().strip()
+    except OSError:
+        said = ''
+    rc = 0
+    if said != repr(base):
+        last = last_tried(st)
+        ok, why = push(settings, f'First Mate missed its checks on {host()}', stopped_message(
+            st, f"No check since {when(last) if last else 'its start'}, more than {MISSED} intervals of {n} "
+                f"minutes; it is restarted."), '')
+        if not ok:
+            say(f'overdue: {why}')
+            rc = 1
+        try:
+            with open(marker, 'w') as f:
+                f.write(repr(base))
+        except OSError:
+            pass
+    log(f'overdue: no check for {int((now - base) // 60)} minutes; restarting {unit}')
+    r = systemctl('restart', unit)
+    if r.returncode != 0:
+        say(f"overdue: systemctl --user restart {unit}: {(r.stderr.strip().splitlines() or ['failed'])[-1]}")
+        rc = 1
+    return rc
+
+
 def main(argv):
     if not argv or argv[0] in ('-h', '--help', 'help'):
         print(USAGE, file=sys.stderr if not argv else sys.stdout)
         return 2 if not argv else 0
     cmd, rest = argv[0], argv[1:]
-    commands = ('start', 'stop', 'status', 'check', 'notify', 'watch')
+    commands = ('start', 'stop', 'status', 'check', 'notify', 'watch', 'enable', 'disable', 'stopped', 'overdue')
     if cmd not in commands:
         say(f'{cmd} is not a command\n{USAGE}')
         return 2
-    if cmd in ('stop', 'status', 'check', 'watch') and rest:
+    if cmd in ('stop', 'status', 'check', 'watch', 'enable', 'disable', 'stopped') and rest:
         say(f'{cmd} takes no arguments')
         return 2
+    if cmd == 'overdue' and (len(rest) != 1 or not re.match(r'[A-Za-z0-9_.@-]+\.service$', rest[0])):
+        say('usage: mate overdue <unit>.service')
+        return 2
+    if cmd == 'enable':
+        return cmd_enable()
+    if cmd == 'disable':
+        return cmd_disable()
     try:
         settings = read_settings()
     except SettingsError as e:
@@ -904,6 +1163,10 @@ def main(argv):
         return cmd_check(settings)
     if cmd == 'notify':
         return cmd_notify(settings, rest)
+    if cmd == 'stopped':
+        return cmd_stopped(settings)
+    if cmd == 'overdue':
+        return cmd_overdue(settings, rest[0])
     return watch(settings)
 
 
