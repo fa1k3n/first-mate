@@ -1,6 +1,7 @@
 """The First Mate at boot (#4): mate enable and disable, mate start --resume as the unit runs it, the message when it
 stops (mate stopped, the unit's OnFailure=), the message when it misses its checks (mate overdue, the timer), and the
 log they quote. systemctl and loginctl are fakes; nothing real is enabled."""
+import json
 import os
 import signal
 import socket
@@ -239,6 +240,58 @@ class Boot(unittest.TestCase):
 
     def test_overdue_needs_the_unit(self):
         self.assertEqual(self.w.run('overdue').returncode, 2)
+
+
+class OwnServer(unittest.TestCase):
+    """mate acts on its own tmux server alone, the one of its socket, as at boot: never the one that $TMUX names when
+    it is run inside another server's window, and never a whole server or session."""
+    OTHER = {'watchbill': ['home', 'first-mate-4'], 'work': ['bash', 'mate']}
+
+    def setUp(self):
+        self.w = World()
+        self.other = os.path.join(self.w.home, 'other')
+        os.makedirs(self.other)
+        with open(os.path.join(self.other, 'windows.json'), 'w') as f:
+            json.dump(self.OTHER, f)
+        self.inside = {'TMUX': f'{self.other}/default,4242,0'}   # run from a window of the other server
+
+    def tearDown(self):
+        self.w.close()
+
+    def other_windows(self):
+        with open(os.path.join(self.other, 'windows.json')) as f:
+            return json.load(f)
+
+    def test_start_inside_another_server_opens_the_window_in_its_own(self):
+        r = self.w.run('start', '-d', '5', **self.inside)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('mate', self.w.windows()['work'])
+        self.assertEqual(self.other_windows(), self.OTHER)
+
+    def test_stop_inside_another_server_leaves_its_sessions_alone(self):
+        self.assertEqual(self.w.run('start', '-d', '5').returncode, 0)
+        r = self.w.run('stop', **self.inside)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn('mate', self.w.windows()['work'])
+        self.assertEqual(self.other_windows(), self.OTHER)
+
+    def test_it_never_kills_a_server_or_a_session(self):
+        self.assertEqual(self.w.run('start', '-d', '5', **self.inside).returncode, 0)
+        self.w.run('check', **self.inside)
+        self.w.run('stop', **self.inside)
+        self.assertEqual(self.w.run('start', '-d', **self.inside).returncode, 0)
+        # a watcher killed, as at a reboot; then resumed, and ended by a signal as at a shutdown
+        os.kill(self.w.state()['pid'], signal.SIGKILL)
+        p = subprocess.Popen([sys.executable, MATE, 'start', '--resume'], env=dict(self.w.env, **self.inside),
+                             cwd=self.w.home, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.assertTrue(wait_for(lambda: self.w.state().get('pid') == p.pid))
+        p.send_signal(signal.SIGTERM)
+        p.communicate(timeout=20)
+        self.w.run('stop', **self.inside)
+        kills = [c for c in self.w.tmux_calls() if c[0].startswith('kill-') and c[0] != 'kill-window']
+        self.assertEqual(kills, [])
+        self.assertTrue(all(c[c.index('-t') + 1] == 'work:mate' for c in self.w.tmux_calls() if c[0] == 'kill-window'))
+        self.assertEqual(self.other_windows(), self.OTHER)
 
 
 if __name__ == '__main__':

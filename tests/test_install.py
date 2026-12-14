@@ -23,7 +23,7 @@ class Install(unittest.TestCase):
         shutil.rmtree(self.home)
 
     def install(self, *args, **extra):
-        env = {k: v for k, v in os.environ.items() if not k.startswith('XDG_')}
+        env = {k: v for k, v in os.environ.items() if not k.startswith('XDG_') and k != 'TMUX'}
         env.update(HOME=self.home, PATH=FAKES + os.pathsep + os.environ.get('PATH', ''), FAKE_SYSTEMD=self.systemd,
                    **extra)
         return subprocess.run(['bash', INSTALL, *args], capture_output=True, text=True, env=env, timeout=30)

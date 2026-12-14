@@ -71,8 +71,9 @@ class World:
         self.units = os.path.join(self.home, '.config', 'systemd', 'user')
         self.set_gh({})
         self.set_windows({'work': ['bash']})
-        self.env = {k: v for k, v in os.environ.items() if not k.startswith(('XDG_', 'FAKE_'))}
-        self.env.update(HOME=self.home, PATH=FAKES + os.pathsep + os.environ.get('PATH', ''),
+        # never the tmux server these tests run in: TMUX would name it before any TMUX_TMPDIR
+        self.env = {k: v for k, v in os.environ.items() if not k.startswith(('XDG_', 'FAKE_')) and k != 'TMUX'}
+        self.env.update(HOME=self.home, PATH=FAKES + os.pathsep + os.environ.get('PATH', ''), TMUX_TMPDIR=self.tmux,
                         FAKE_TMUX_DIR=self.tmux, FAKE_GH=self.gh_table, FAKE_CURL=self.curl,
                         FAKE_SYSTEMD=self.systemd)
 

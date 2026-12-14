@@ -1,12 +1,16 @@
 #!/usr/bin/env python3
 """A stand-in for tmux: its sessions and windows are a JSON file in $FAKE_TMUX_DIR, and each call is a line of
-calls.log there. It answers only what mate asks."""
+calls.log there. It answers only what mate asks.
+
+As the real one, it acts on the server that $TMUX names where that is set (as inside a tmux window), before the one of
+its socket folder: then the sessions are windows.json in the folder of $TMUX's socket path, another server."""
 import json
 import os
 import sys
 
 D = os.environ['FAKE_TMUX_DIR']
-STATE = os.path.join(D, 'windows.json')
+_server = os.environ.get('TMUX', '').split(',')[0]
+STATE = os.path.join(os.path.dirname(_server) if _server else D, 'windows.json')
 
 
 def load():
