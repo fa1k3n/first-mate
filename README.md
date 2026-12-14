@@ -21,6 +21,66 @@ First Mate keeps one person's watch while they are away. It is that person's age
 
 A feature belongs here only if it acts for one person, across that person's work, while they are away. What a machine or a queue needs is Bosun's; the rules of the work are Watchbill's (fa1k3n/watchbill).
 
+## Install
+
+You need Python 3.9 or later, `tmux`, `gh` (logged in), and `curl` for pushes.
+
+```sh
+git clone <this repository> && cd first-mate
+./install.sh                      # mate into ~/.local/bin, the skill into ~/.claude/skills/first-mate
+./install.sh --skills <folder>    # another agent's folder of skills
+```
+
+Both are links to the checkout, so a `git pull` updates them. `install.sh` can be run again; it never replaces a file that is not its own link.
+
+## Settings
+
+One file, `~/.config/first-mate/config.yml` (or under `$XDG_CONFIG_HOME`). It is a small part of YAML: `key: value`, lists as `[a, b]` or as `- a` lines, and comments. Anything else is refused.
+
+```yaml
+repositories: [example/repo, example/other]   # watched, in this order; a bare issue number is of the first
+owner: example-owner          # the person's account: only its comments are answers
+bot: example-bot              # the account the agent posts as, and whose approval counts
+agent: [claude, --model, opus]   # the agent command; another assistant's is set the same way
+brief: ~/first-mate-brief.md  # what the agent is told to read and run
+interval: 4                   # minutes between two looks, 2 to 30 (4 by default)
+autonomy: recommend           # watch, recommend (the default) or act
+tmux_session: mate            # the tmux session the window mate opens in (mate by default)
+start_wait: 15                # seconds the agent is given to start before the brief is typed
+ntfy_server: https://ntfy.sh  # optional
+ntfy_topic: example-topic     # optional; a secret, never printed
+```
+
+The levels of autonomy:
+
+- `watch`: reports and asks; decides nothing.
+- `recommend`: takes the recommended option where it follows from something written; has conflicts rebased, red checks fixed; builds what the brief names once the awaited issues are merged.
+- `act`: all of recommend, and takes up open issues of the next milestone that have no open question.
+
+At every level, never: merging, signing, accepting a plan, deleting, changing a JSON format, installing.
+
+## The commands
+
+- `mate start [-d] [--every <minutes>] [--autonomy <level>] [<issue>...]`: opens the window `mate` in the tmux session, starts the agent there and types "Read <brief> and run it.". The issues are those awaited: a number (of the first repository) or `owner/name#number`. The watcher runs in the foreground of `mate start` until `mate stop` or a signal ends it, so that it can run as a long-running job; with `-d` it runs as a process of its own beside the window. Refused while a window `mate` is open.
+- `mate stop`: ends the watcher, sends `/exit` to the agent and closes the window.
+- `mate status`: running or not, since when, the autonomy, the last change, and what is left for you: the open `[decide]` questions and the pull requests ready.
+- `mate check`: looks now, and types the changes into the window.
+- `mate notify <title> <message> <url>`: one push through ntfy, for the agent.
+
+Exit status: 0 done or running, 1 refused or not running, 2 used wrongly or not set up.
+
+The watcher looks with `gh` at the open pull requests of each repository (draft, conflicts, checks, the bot's approval), the issues awaited, the issues opened since the start, and the bot's `[decide]` comments with the person's answers after them. The first look says only what needs acting on; later ones say what changed. Each change is typed into the window as one line, `[mate] <what changed>`. Where the window is not there, nothing is typed and the change waits for it. Where a topic is set, a pull request that becomes ready, and the window gone, are pushed to the phone.
+
+The state is one file, `~/.local/state/first-mate/state.json` (or under `$XDG_STATE_HOME`): on or off, since when, the issues awaited, the autonomy, the watcher's process, and what the last look saw.
+
+## Tests
+
+```sh
+python3 -m unittest discover -s tests -v
+```
+
+They use a fake `tmux`, `gh` and `curl`, and a temporary home; nothing real is asked.
+
 ## Licence
 
 Apache 2.0, see [LICENSE](LICENSE) and [NOTICE](NOTICE).
