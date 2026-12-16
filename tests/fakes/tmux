@@ -3,7 +3,11 @@
 calls.log there. It answers only what mate asks.
 
 As the real one, it acts on the server that $TMUX names where that is set (as inside a tmux window), before the one of
-its socket folder: then the sessions are windows.json in the folder of $TMUX's socket path, another server."""
+its socket folder: then the sessions are windows.json in the folder of $TMUX's socket path, another server.
+
+The agent runs in a window until /exit is typed there; with $FAKE_AGENT_EXITS set it ends at once, says that text, and
+its shell is what the window shows. With $FAKE_AGENT_ASKS set it waits at a question that takes no text and whose
+answer to Enter is to exit, as Claude Code's whether the folder is trusted: it ends at the first Enter, with that text."""
 import json
 import os
 import sys
@@ -11,6 +15,9 @@ import sys
 D = os.environ['FAKE_TMUX_DIR']
 _server = os.environ.get('TMUX', '').split(',')[0]
 STATE = os.path.join(os.path.dirname(_server) if _server else D, 'windows.json')
+
+
+EXITED = os.path.join(D, 'exited')   # /exit was typed since the last window was opened
 
 
 def load():
@@ -35,6 +42,10 @@ def main(a):
         f.write(json.dumps(a) + '\n')
     s = load()
     cmd = a[0] if a else ''
+    if cmd in ('new-session', 'new-window') and os.path.exists(EXITED):
+        os.remove(EXITED)
+    if cmd == 'send-keys' and (a[-1] == '/exit' or os.environ.get('FAKE_AGENT_ASKS') and a[3:] == ['Enter']):
+        open(EXITED, 'w').close()
     if cmd == 'has-session':
         return 0 if opt(a, '-t') in s else 1
     if cmd == 'new-session':
@@ -56,7 +67,7 @@ def main(a):
             return 1
         print('\n'.join(s[t]))
         return 0
-    if cmd in ('send-keys', 'kill-window', 'display-message'):
+    if cmd in ('send-keys', 'kill-window', 'display-message', 'capture-pane'):
         sess, _, win = opt(a, '-t').partition(':')
         if win not in s.get(sess, []):
             print(f"can't find window: {win}", file=sys.stderr)
@@ -65,7 +76,11 @@ def main(a):
             s[sess].remove(win)
             save(s)
         if cmd == 'display-message':
-            print('bash')
+            shell = os.environ.get('FAKE_AGENT_EXITS') or os.path.exists(EXITED)
+            # no process has the pid 0: what runs is told by the command's name
+            print(a[-1].replace('#{pane_pid}', '0').replace('#{pane_current_command}', 'bash' if shell else 'claude'))
+        if cmd == 'capture-pane':
+            print('$ claude --model opus\n' + (os.environ.get('FAKE_AGENT_EXITS') or os.environ.get('FAKE_AGENT_ASKS', '')) + '\n$\n\n')
         return 0
     print(f'fake tmux: not known: {a}', file=sys.stderr)
     return 1

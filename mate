@@ -58,6 +58,10 @@ SIGNALLED = 143       # the exit of a watcher under --resume ended by a signal: 
 MISSED = 3            # intervals without a check before it is said and the unit restarted
 LOG_KEEP = 200        # lines of the log kept
 LOG_SAID = 5          # lines of the log a message quotes
+PANE_SAID = 8         # lines of the window quoted where the agent did not start
+SETTLE = 2            # seconds more than start_wait an agent not running yet is looked for
+TAKEN = 5             # seconds at most (and no more than start_wait) the agent is looked at once the brief is typed
+SHELLS = ('bash', 'sh', 'dash', 'zsh', 'fish', 'ksh')
 
 # What the agent may do without asking: each level, what it does, and a short form for mate status.
 LEVELS = (
@@ -215,7 +219,7 @@ SESSION = re.compile(r'[A-Za-z0-9_-]+$')
 TOPIC = re.compile(r'[A-Za-z0-9_-]{1,64}$')
 SERVER = re.compile(r'https?://[^\s/]+(/\S*)?$')
 DEFAULTS = {'interval': 4, 'autonomy': 'recommend', 'tmux_session': 'mate', 'start_wait': 15,
-            'ntfy_server': 'https://ntfy.sh', 'ntfy_topic': None}
+            'workdir': None, 'ntfy_server': 'https://ntfy.sh', 'ntfy_topic': None}
 REQUIRED = ('repositories', 'owner', 'bot', 'agent', 'brief')
 KNOWN = set(REQUIRED) | set(DEFAULTS)
 
@@ -282,6 +286,11 @@ def read_settings(path=None):
         if not isinstance(b, str) or not os.path.isabs(os.path.expanduser(b)):
             raise SettingsError('brief: the full path of the brief')
         s['brief'] = os.path.expanduser(b)
+        if 'workdir' in d:
+            f = d['workdir']
+            if not isinstance(f, str) or not os.path.isabs(os.path.expanduser(f)):
+                raise SettingsError('workdir: the full path of one folder')
+            s['workdir'] = os.path.expanduser(f)
         if 'ntfy_server' in d:
             s['ntfy_server'] = _word(d, 'ntfy_server', SERVER, 'an http or https address').rstrip('/')
         if 'ntfy_topic' in d:
@@ -667,13 +676,91 @@ def type_lines(settings, lines):
         tmux('send-keys', '-t', target(settings), 'Enter')
 
 
-def open_window(settings):
+def enters(folder):
+    """The folder is there and can be entered; else tmux would open the home folder and say nothing."""
+    return os.path.isdir(folder) and os.access(folder, os.X_OK)
+
+
+def open_window(settings, folder):
+    """The window opened in the folder. tmux reads -c as a format, so a # in it is doubled, but
+    for a run of # before a [, which tmux keeps as it is."""
     s = settings['tmux_session']
+    at = ('-c', re.sub(r'#+(?![#\[])', lambda m: m.group() * 2, folder))
     if tmux('has-session', '-t', s).returncode == 0:
-        r = tmux('new-window', '-d', '-t', f'{s}:', '-n', WINDOW)
+        r = tmux('new-window', '-d', '-t', f'{s}:', '-n', WINDOW, *at)
     else:
-        r = tmux('new-session', '-d', '-s', s, '-n', WINDOW)
+        r = tmux('new-session', '-d', '-s', s, '-n', WINDOW, *at)
     return r.returncode == 0
+
+
+def group_of(pid):
+    """The process group of the process, and the one in front on its terminal."""
+    with open(f'/proc/{pid}/stat') as f:
+        x = f.read().rsplit(')', 1)[-1].split()
+    return int(x[2]), int(x[5])
+
+
+def alone(pid):
+    """No other process is in the group that pid leads."""
+    for p in os.listdir('/proc'):
+        try:
+            if p.isdigit() and int(p) != pid and group_of(p)[0] == pid:
+                return False
+        except (OSError, IndexError, ValueError):   # it ended meanwhile
+            pass
+    return True
+
+
+def waits(args):
+    """The command line is of a shell with no script and no command."""
+    if os.path.basename(args[0]).lstrip('-') not in SHELLS:
+        return False
+    rest = iter(args[1:])
+    for x in rest:
+        if x in ('--rcfile', '--init-file', '-o', '+o', '-O', '+O'):
+            next(rest, None)   # its value
+        elif not x.startswith(('-', '+')):
+            return False
+    return True
+
+
+def in_front(pid):
+    """Whether something runs in front of the shell pid on its terminal; None where it cannot be told. The name of the
+    command does not tell: an agent that is a shell script is named as the shell is. A shell in front with no script
+    and no command (a start-up file may start one) is a shell that waits, not the agent; but one that is not
+    alone in its group runs something: a subshell has the command line of its shell."""
+    try:
+        group, front = group_of(pid)
+    except (OSError, IndexError, ValueError):
+        return None
+    if front <= 0:
+        return None
+    if front == group:
+        return False
+    try:
+        with open(f'/proc/{front}/cmdline', 'rb') as f:
+            args = f.read().decode('utf-8', 'replace').rstrip('\0').split('\0')
+    except OSError:
+        return True
+    return not (waits(args) and alone(front))
+
+
+def agent_runs(settings):
+    """The window is there and something runs in it, not its shell alone."""
+    if not window_there(settings):
+        return False
+    r = tmux('display-message', '-p', '-t', target(settings), '#{pane_pid} #{pane_current_command}')
+    pid, _, command = r.stdout.strip().partition(' ')
+    if r.returncode != 0 or not command:
+        return False
+    front = in_front(pid)
+    return command not in SHELLS if front is None else front
+
+
+def pane_tail(settings):
+    """The last lines of the window: what an agent that ended said."""
+    r = tmux('capture-pane', '-p', '-J', '-t', target(settings))
+    return [x.rstrip() for x in r.stdout.splitlines() if x.strip()][-PANE_SAID:]
 
 
 def close_window(settings, limit=60):
@@ -688,7 +775,7 @@ def close_window(settings, limit=60):
     end = time.time() + limit
     while time.time() < end:
         r = tmux('display-message', '-p', '-t', w, '#{pane_current_command}')
-        if r.returncode != 0 or r.stdout.strip() in ('bash', 'sh', 'dash', 'zsh', 'fish', 'ksh'):
+        if r.returncode != 0 or r.stdout.strip() in SHELLS:
             break
         time.sleep(2)
     tmux('kill-window', '-t', w)
@@ -861,15 +948,23 @@ def cmd_start(settings, args):
     if not os.path.isfile(settings['brief']):
         say(f"start: write the brief {settings['brief']} first")
         return 2
+    try:
+        folder = settings['workdir'] or os.getcwd()
+    except OSError:
+        say('start: the folder it is run in is gone; run it in another, or set workdir')
+        return 2
+    if not enters(folder):
+        say(f'start: {folder} (workdir, or where mate start is run) is not a folder that can be entered')
+        return 2
     on_signals()   # a signal from here on stops what was started, the window and the agent included
     try:
-        return start_watch(settings, detach, every, level, issues)
+        return start_watch(settings, folder, detach, every, level, issues)
     except Ended:
         stop_now(settings, os.getpid())
         return 0
 
 
-def start_watch(settings, detach, every, level, issues):
+def start_watch(settings, folder, detach, every, level, issues):
     if window_there(settings):
         say(f"start: a window {WINDOW} is already open in the tmux session {settings['tmux_session']}; close it first")
         return 1
@@ -882,17 +977,17 @@ def start_watch(settings, detach, every, level, issues):
         if not detach:
             st['pid'] = os.getpid()
         save(st)
+        keep_folder(folder)
     awaited = ', '.join(issue_key(i, settings) for i in issues) or 'none'
     log(f"start: issues awaited: {awaited}; autonomy {st['autonomy']}")
-    if not open_window(settings):
-        with Lock():
-            st = load()
-            st.update(on=False, until=time.time(), pid=None)
-            save(st)
+    if not open_window(settings, folder):
+        mark(on=False, until=time.time(), pid=None)
         say(f"start: no window could be opened in the tmux session {settings['tmux_session']}")
         log('start: no window could be opened; off')
         return 1
-    start_agent(settings)
+    if not start_agent(settings):
+        mark(on=False, until=time.time(), pid=None)
+        return 1
     w = target(settings)
     if detach:
         p = subprocess.Popen([sys.executable, os.path.abspath(__file__), 'watch'], stdin=subprocess.DEVNULL,
@@ -908,20 +1003,66 @@ def start_watch(settings, detach, every, level, issues):
     return watch(settings)
 
 
+def keep_folder(folder):
+    """The folder of the window kept for mate start --resume, which the unit runs in the home folder."""
+    with open(os.path.join(state_dir(), 'folder'), 'w', encoding='utf-8', errors='surrogateescape') as f:
+        f.write(folder)
+
+
+def kept_folder():
+    try:
+        with open(os.path.join(state_dir(), 'folder'), encoding='utf-8', errors='surrogateescape') as f:
+            return f.read()
+    except OSError:
+        return ''
+
+
 def start_agent(settings):
-    """The agent started in the window, and the brief typed to it after start_wait."""
+    """The agent started in the window, and the brief typed to it after start_wait; False where it did not start."""
     mark(briefed=False)
     tmux('send-keys', '-t', target(settings), ' '.join(shlex.quote(x) for x in settings['agent']), 'Enter')
-    brief(settings)
+    return brief(settings)
 
 
 def brief(settings):
-    """The brief typed to the agent after start_wait; the state then says it was briefed."""
+    """The brief typed to the agent after start_wait; the state then says it was briefed. False where the agent is not
+    running by then: nothing is typed, as the shell would run it. False too where the brief ends it: an agent that
+    waits at a question, as Claude Code's whether the folder is trusted, takes the Enter as its answer."""
     w = target(settings)
     time.sleep(settings['start_wait'])
+    end = time.time() + SETTLE
+    while not agent_runs(settings):
+        if time.time() < end:
+            time.sleep(0.2)
+            continue
+        return not_started(settings, f"the agent is not running in the window {w} after start_wait "
+                                     f"({settings['start_wait']} seconds); no brief was typed")
     tmux('send-keys', '-t', w, '-l', f"Read {settings['brief']} and run it.")
     tmux('send-keys', '-t', w, 'Enter')
     mark(briefed=True)
+    end = time.time() + min(TAKEN, settings['start_wait'])
+    while agent_runs(settings):
+        if time.time() >= end:
+            return True
+        time.sleep(0.2)
+    return not_started(settings, f'the agent in the window {w} ended as the brief was typed: it may have been at a '
+                                 f'question, such as whether it may trust the folder')
+
+
+def not_started(settings, why):
+    """Says why, with the window's last lines, and closes the window, so that the next start is not refused.
+    Where the watch is off by now, mate stop ended it, and that is what is said."""
+    there = window_there(settings)   # tmux takes a name's beginning too: without it, mate-x would be read and closed
+    tail = pane_tail(settings) if there else []
+    if not load().get('on'):
+        say('start: ended by mate stop')
+    else:
+        say(f'start: {why}. The window is closed'
+            + ('; its last lines:\n' + '\n'.join(f'  {x}' for x in tail) if tail else ''))
+        log(f'start: {why}')
+    if there:
+        tmux('kill-window', '-t', target(settings))
+    return False
 
 
 def mark(**kw):
@@ -935,8 +1076,10 @@ def mark(**kw):
 
 def resume_watch(settings):
     """mate start --resume: where the watch is on, it goes on as it last ran: its issues, autonomy, interval and
-    since. Where the window is gone it is opened and the agent started and briefed; where it is there (the watcher
-    restarted, not the machine), it is only watched. Where the watch is off, nothing starts."""
+    since. Where the window is gone it is opened, in workdir or the folder of that mate start, and the agent started
+    and briefed; where it is there (the watcher restarted, not the machine), it is only watched. Where the agent does
+    not start, it ends with 1 and the watch stays on, for the unit to try again. Where the watch is off, nothing
+    starts."""
     me = os.getpid()
     with Lock():
         st = load()
@@ -954,14 +1097,21 @@ def resume_watch(settings):
         log(f'resume: the window is there; watching; issues awaited: {awaited}')
         if st.get('briefed') is False:   # the last run ended between the agent and its brief
             log('resume: the agent was not briefed; briefing it')
-            brief(settings)
+            if not brief(settings):
+                return 1
     else:
         log(f"resume: issues awaited: {awaited}; autonomy {st.get('autonomy')}; opening the window")
-        if not open_window(settings):
+        folder = settings['workdir'] or kept_folder() or os.getcwd()
+        if not enters(folder):
+            say(f'start: the folder of the window, {folder}, is not there or cannot be entered')
+            log('resume: the folder of the window is not there or cannot be entered')
+            return 1
+        if not open_window(settings, folder):
             say(f"start: no window could be opened in the tmux session {settings['tmux_session']}")
             log('resume: no window could be opened')
             return 1
-        start_agent(settings)
+        if not start_agent(settings):
+            return 1
     print(f'First Mate: on again; window {target(settings)}; issues awaited: {awaited}', flush=True)
     return watch(settings, keep=True)
 

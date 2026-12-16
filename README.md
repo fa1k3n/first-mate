@@ -46,6 +46,7 @@ brief: ~/first-mate-brief.md  # what the agent is told to read and run
 interval: 4                   # minutes between two looks, 2 to 30 (4 by default)
 autonomy: recommend           # watch, recommend (the default) or act
 tmux_session: mate            # the tmux session the window mate opens in (mate by default)
+workdir: ~/projects/repo      # the folder the window opens in; by default the one mate start is run in
 start_wait: 15                # seconds the agent is given to start before the brief is typed
 ntfy_server: https://ntfy.sh  # optional
 ntfy_topic: example-topic     # optional; a secret, never printed
@@ -61,7 +62,7 @@ At every level, never: merging, signing, accepting a plan, deleting, changing a 
 
 ## The commands
 
-- `mate start [-d] [--every <minutes>] [--autonomy <level>] [<issue>...]`: opens the window `mate` in the tmux session, starts the agent there and types "Read <brief> and run it.". The issues are those awaited: a number (of the first repository) or `owner/name#number`. The watcher runs in the foreground of `mate start` until `mate stop` or a signal ends it, so that it can run as a long-running job; with `-d` it runs as a process of its own beside the window. Refused while a window `mate` is open. The window is always in the default tmux server (the one of `TMUX_TMPDIR`), the one the unit finds at boot, even where `mate` is run from a window of another server; `mate` closes its own window alone, never a session or a server.
+- `mate start [-d] [--every <minutes>] [--autonomy <level>] [<issue>...]`: opens the window `mate` in the tmux session, starts the agent there and types "Read <brief> and run it.". The window opens in `workdir:`, or in the folder `mate start` is run in: one where the agent starts without a question (Claude Code asks whether a folder is trusted, and nobody is there to answer). Where the agent is not running after `start_wait`, nothing is typed, and where it ends as the brief is typed (the Enter answered its question), nothing more is: `mate start` says the window's last lines, closes it and ends with 1. The issues are those awaited: a number (of the first repository) or `owner/name#number`. The watcher runs in the foreground of `mate start` until `mate stop` or a signal ends it, so that it can run as a long-running job; with `-d` it runs as a process of its own beside the window. Refused while a window `mate` is open. The window is always in the default tmux server (the one of `TMUX_TMPDIR`), the one the unit finds at boot, even where `mate` is run from a window of another server; `mate` closes its own window alone, never a session or a server.
 - `mate stop`: ends the watcher, sends `/exit` to the agent and closes the window.
 - `mate status`: running or not, since when, the autonomy, the last change, and what is left for you: the open `[decide]` questions and the pull requests ready.
 - `mate check`: looks now, and types the changes into the window.
@@ -72,18 +73,18 @@ Exit status: 0 done or running, 1 refused or not running, 2 used wrongly or not 
 
 The watcher looks with `gh` at the open pull requests of each repository (draft, conflicts, checks, the bot's approval), the issues awaited, the issues opened since the start, and the bot's `[decide]` comments with the person's answers after them. The first look says only what needs acting on; later ones say what changed. Each change is typed into the window as one line, `[mate] <what changed>`. Where the window is not there, nothing is typed and the change waits for it. Where a topic is set, a pull request that becomes ready, and the window gone, are pushed to the phone.
 
-The state is one file, `~/.local/state/first-mate/state.json` (or under `$XDG_STATE_HOME`): on or off, since when, the issues awaited, the autonomy, the watcher's process, and what the last look saw.
+The state is one file, `~/.local/state/first-mate/state.json` (or under `$XDG_STATE_HOME`): on or off, since when, the issues awaited, the autonomy, the watcher's process, and what the last look saw. Beside it, `folder` holds the folder of the window, for the start at boot.
 
 ## At boot
 
 On a machine with no Bosun (on one with it, it can run as a long-running job of Bosun's instead), `mate enable` has systemd start it at boot, as it last ran:
 
-- `first-mate.service` runs `mate start --resume`. Where the watch is on, that goes on with its issues, autonomy, interval and since; where the window `mate` is gone, it opens it, starts the agent and types the brief, and where it is there it only watches. After `mate stop` (the watch off), it starts nothing. A signal ends the watcher but not the watch (exit 143), so a shutdown is not a `mate stop`; a watcher killed by anything but systemd is restarted (`Restart=on-failure`, 5 starts in 10 minutes).
+- `first-mate.service` runs `mate start --resume`. Where the watch is on, that goes on with its issues, autonomy, interval and since; where the window `mate` is gone, it opens it, in `workdir:` or the folder of that `mate start`, starts the agent and types the brief, and where it is there it only watches. Where the agent does not start, it ends with 1, a failure that systemd restarts. After `mate stop` (the watch off), it starts nothing. A signal ends the watcher but not the watch (exit 143), so a shutdown is not a `mate stop`; a watcher killed by anything but systemd is restarted (`Restart=on-failure`, 5 starts in 10 minutes).
 - Where the restarts are spent, `OnFailure=` runs `first-mate-stopped.service`: one push, naming the host, since when it ran and the last lines of its log, `~/.local/state/first-mate/log`. Where the window `mate` is gone, the watcher pushes the same.
 - `first-mate-check.timer` looks every 2 minutes: where no check was tried for three intervals while the watch is on, it pushes once for those missed checks, ends the watcher that hangs (the unit's, or one of `mate start -d`) and restarts the service. A Mate that hangs is caught as well as one that ends.
 - Where another watcher holds the watch (one of `mate start` run by hand), `mate start --resume` leaves it and ends with 0. A failed push is sent again at the next pass; a unit that fails again with no check made between sends nothing more.
 
-For it to start with nobody logged in, the user needs linger: `loginctl enable-linger <user>`. `mate enable` says so where it is off. `mate enable` takes effect at the next boot; before that, `systemctl --user start first-mate` takes over a watch that is on and whose watcher is gone. Until #3, the window at boot opens in the home folder, where the agent may ask to be trusted.
+For it to start with nobody logged in, the user needs linger: `loginctl enable-linger <user>`. `mate enable` says so where it is off. `mate enable` takes effect at the next boot; before that, `systemctl --user start first-mate` takes over a watch that is on and whose watcher is gone.
 
 ## Tests
 
