@@ -47,6 +47,7 @@ class Settings(unittest.TestCase):
         self.assertIsNone(s['ntfy_topic'])
         self.assertEqual(s['agent'], ['claude'])
         self.assertEqual(s['start_wait'], 15)
+        self.assertIsNone(s['workdir'])
 
     def test_the_test_settings_are_read_and_the_brief_path_expanded(self):
         self.write(CONFIG)
@@ -55,6 +56,10 @@ class Settings(unittest.TestCase):
         self.assertEqual(s['brief'], os.path.expanduser('~/brief.md'))
         self.assertEqual(s['ntfy_topic'], TOPIC)
         self.assertEqual(s['tmux_session'], 'work')
+
+    def test_the_workdir_is_expanded(self):
+        self.write(CONFIG + 'workdir: ~/projects/one\n')
+        self.assertEqual(mate.read_settings(self.path)['workdir'], os.path.expanduser('~/projects/one'))
 
     def test_a_missing_file_is_refused(self):
         with self.assertRaises(mate.SettingsError) as e:
@@ -67,7 +72,8 @@ class Settings(unittest.TestCase):
         bad = [('interval', '1'), ('interval', '31'), ('interval', 'four'), ('autonomy', 'all'),
                ('repositories', 'example/repo'), ('repositories', '[not-a-repo]'), ('repositories', '[]'),
                ('agent', '[]'), ('agent', 'claude'), ('owner', '[a, b]'), ('ntfy_server', 'ftp://x'),
-               ('colour', 'blue'), ('start_wait', '-1')]
+               ('colour', 'blue'), ('start_wait', '-1'),
+               ('workdir', 'projects/one'), ('workdir', '[/a, /b]')]
         for key, value in bad:
             d = dict(base, **{key: value})
             self.write(''.join(f'{k}: {v}\n' for k, v in d.items()))

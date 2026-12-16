@@ -99,6 +99,16 @@ class World:
                 time.sleep(0.05)
         shutil.rmtree(self.home, ignore_errors=True)
 
+    def set_conf(self, line):
+        """One line more in the settings."""
+        with open(self.conf, 'a') as f:
+            f.write(line + '\n')
+
+    def opened_in(self):
+        """The folder of each window opened (-c), in order; None where none was named."""
+        return [c[c.index('-c') + 1] if '-c' in c else None for c in self.tmux_calls()
+                if c[0] in ('new-window', 'new-session')]
+
     def set_gh(self, table):
         with open(self.gh_table, 'w') as f:
             json.dump(table, f)
@@ -166,7 +176,7 @@ class World:
         except (OSError, ValueError):
             return {}
 
-    def run(self, *args, timeout=30, **extra):
+    def run(self, *args, timeout=30, cwd=None, **extra):
         env = dict(self.env, **extra)
         return subprocess.run([sys.executable, MATE, *args], capture_output=True, text=True, env=env,
-                              timeout=timeout, cwd=self.home)
+                              timeout=timeout, cwd=cwd or self.home)
