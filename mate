@@ -676,10 +676,16 @@ def type_lines(settings, lines):
         tmux('send-keys', '-t', target(settings), 'Enter')
 
 
+def enters(folder):
+    """The folder is there and can be entered; else tmux would open the home folder and say nothing."""
+    return os.path.isdir(folder) and os.access(folder, os.X_OK)
+
+
 def open_window(settings, folder):
-    """The window opened in the folder. tmux reads -c as a format, so a # in it is doubled."""
+    """The window opened in the folder. tmux reads -c as a format, so a # in it is doubled, but
+    for a run of # before a [, which tmux keeps as it is."""
     s = settings['tmux_session']
-    at = ('-c', folder.replace('#', '##'))
+    at = ('-c', re.sub(r'#+(?![#\[])', lambda m: m.group() * 2, folder))
     if tmux('has-session', '-t', s).returncode == 0:
         r = tmux('new-window', '-d', '-t', f'{s}:', '-n', WINDOW, *at)
     else:
@@ -689,14 +695,24 @@ def open_window(settings, folder):
 
 def in_front(pid):
     """Whether something runs in front of the shell pid on its terminal; None where it cannot be told. The name of the
-    command does not tell: an agent that is a shell script is named as the shell is."""
+    command does not tell: an agent that is a shell script is named as the shell is. A shell in front with no script
+    and no command (a start-up file may start one) is a shell that waits, not the agent."""
     try:
         with open(f'/proc/{pid}/stat') as f:
             x = f.read().rsplit(')', 1)[-1].split()
         group, front = int(x[2]), int(x[5])
     except (OSError, IndexError, ValueError):
         return None
-    return front != group if front > 0 else None
+    if front <= 0:
+        return None
+    if front == group:
+        return False
+    try:
+        with open(f'/proc/{front}/cmdline', 'rb') as f:
+            args = f.read().decode('utf-8', 'replace').rstrip('\0').split('\0')
+    except OSError:
+        return True
+    return os.path.basename(args[0]).lstrip('-') not in SHELLS or any(not x.startswith('-') for x in args[1:])
 
 
 def agent_runs(settings):
@@ -907,8 +923,8 @@ def cmd_start(settings, args):
     except OSError:
         say('start: the folder it is run in is gone; run it in another, or set workdir')
         return 2
-    if not os.path.isdir(folder):
-        say(f'start: workdir: {folder} is not a folder')
+    if not enters(folder):
+        say(f'start: {folder} (workdir, or where mate start is run) is not a folder that can be entered')
         return 2
     on_signals()   # a signal from here on stops what was started, the window and the agent included
     try:
@@ -1004,7 +1020,11 @@ def brief(settings):
 
 
 def not_started(settings, why):
-    """Says why, with the window's last lines, and closes the window, so that the next start is not refused."""
+    """Says why, with the window's last lines, and closes the window, so that the next start is not refused.
+    Where the watch is off by now, mate stop ended the agent, and that is what is said."""
+    if not load().get('on'):
+        say('start: ended by mate stop')
+        return False
     there = window_there(settings)   # tmux takes a name's beginning too: without it, mate-x would be read and closed
     tail = pane_tail(settings) if there else []
     say(f'start: {why}. The window is closed'
@@ -1052,9 +1072,9 @@ def resume_watch(settings):
     else:
         log(f"resume: issues awaited: {awaited}; autonomy {st.get('autonomy')}; opening the window")
         folder = settings['workdir'] or kept_folder() or os.getcwd()
-        if not os.path.isdir(folder):
-            say(f'start: the folder of the window, {folder}, is not there')
-            log('resume: the folder of the window is not there')
+        if not enters(folder):
+            say(f'start: the folder of the window, {folder}, is not there or cannot be entered')
+            log('resume: the folder of the window is not there or cannot be entered')
             return 1
         if not open_window(settings, folder):
             say(f"start: no window could be opened in the tmux session {settings['tmux_session']}")
