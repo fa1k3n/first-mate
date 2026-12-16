@@ -1,5 +1,7 @@
 """Where the window opens and whether the agent started (#3): the folder of the window (workdir:, or the one mate start
 is run in), kept for mate start --resume; and no brief typed where the agent is not running."""
+import contextlib
+import io
 import os
 import pty
 import shutil
@@ -9,6 +11,7 @@ import sys
 import tempfile
 import time
 import unittest
+import unittest.mock
 
 from helpers import MATE, World, load_mate
 from test_commands import alive, wait_for
@@ -175,6 +178,17 @@ class Start(unittest.TestCase):
         self.assertNotIn('not running', err + self.w.log())
         self.assertEqual(self.w.typed(), ['/exit'])
 
+    def test_a_mate_stop_before_the_window_is_there_leaves_no_window(self):
+        # second review f7: the stop found no window to close, and the start opened it after
+        s = dict(mate.DEFAULTS, tmux_session='work')
+        with unittest.mock.patch.dict(os.environ, self.w.env):
+            self.w.put_state({'on': False})
+            self.w.set_windows({'work': ['bash', 'mate']})
+            with contextlib.redirect_stderr(io.StringIO()) as err:
+                self.assertFalse(mate.not_started(s, 'the agent is not running'))
+        self.assertIn('mate stop', err.getvalue())
+        self.assertEqual(self.w.windows(), {'work': ['bash']})
+
     def test_resume_where_the_agent_exits_at_once_types_nothing_and_ends_with_1(self):
         # the watch stays on and the window is closed: the unit's next restart tries again, then OnFailure= says it
         self.w.put_state({'on': True, 'since': time.time() - 60, 'issues': [], 'autonomy': 'recommend', 'pid': None})
@@ -247,6 +261,29 @@ class InFront(unittest.TestCase):
             os.kill(pid, signal.SIGKILL)
             os.waitpid(pid, 0)
             os.close(fd)   # the terminal hangs up: what ran on it ends
+
+    def in_a_shell(self, lines, want):
+        """in_front of a real interactive shell, two seconds after the lines were typed to it."""
+        pid, fd = pty.fork()
+        if pid == 0:
+            os.execvp('bash', ['bash', '--norc', '--noprofile', '-i'])
+        try:
+            self.assertTrue(wait_for(lambda: mate.in_front(pid) is False))
+            os.write(fd, lines)
+            time.sleep(2)
+            self.assertIs(mate.in_front(pid), want)
+        finally:
+            os.kill(pid, signal.SIGKILL)
+            os.waitpid(pid, 0)
+            os.close(fd)
+
+    def test_an_agent_run_in_a_subshell_is_the_agent(self):
+        # second review f5: the subshell has the command line of its shell, a bare one
+        self.in_a_shell(b'myagent() { (cd / && sleep 30; echo bye); }; myagent\n', True)
+
+    def test_a_shell_started_with_the_value_of_an_option_is_not_the_agent(self):
+        # second review f6
+        self.in_a_shell(b'bash --rcfile /dev/null -O extglob\n', False)
 
     def test_where_it_cannot_be_told(self):
         self.assertIsNone(mate.in_front(0))
