@@ -74,6 +74,25 @@ class Start(unittest.TestCase):
         self.start(cwd=self.folder('c#{x}'))
         self.assertEqual(self.w.opened_in(), [os.path.join(os.path.realpath(self.w.home), 'c##{x}')])
 
+    def test_a_hash_before_a_bracket_is_kept_as_tmux_keeps_it(self):
+        # review f2: tmux reads ## as # but leaves a run of # before a [ as it is
+        self.start(cwd=self.folder('a#[b#'))
+        self.assertEqual(self.w.opened_in(), [os.path.join(os.path.realpath(self.w.home), 'a#[b##')])
+
+    @unittest.skipIf(os.getuid() == 0, 'root enters any folder')
+    def test_a_folder_that_cannot_be_entered_is_refused(self):
+        # review f3
+        shut = self.folder('shut')
+        self.w.set_conf(f'workdir: {shut}')
+        os.chmod(shut, 0o600)
+        r = self.w.run('start', '-d')
+        self.assertEqual(r.returncode, 2)
+        self.assertEqual(self.w.tmux_calls(), [])
+        self.w.put_state({'on': True, 'since': time.time() - 60, 'issues': [], 'autonomy': 'recommend', 'pid': None})
+        r = self.w.run('start', '--resume', timeout=10)
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(self.w.opened_in(), [])
+
     def test_a_workdir_that_is_not_a_folder_is_exit_2(self):
         # tmux would open the window in the home folder and say nothing
         self.w.set_conf('workdir: ~/nowhere')
@@ -140,6 +159,22 @@ class Start(unittest.TestCase):
         self.assertEqual(self.w.windows(), {'work': ['bash']})
         self.assertTrue(self.w.state()['on'])
 
+    def test_a_mate_stop_meanwhile_is_not_said_as_an_agent_that_did_not_start(self):
+        # review f4
+        with open(self.w.conf) as f:
+            text = f.read()
+        with open(self.w.conf, 'w') as f:
+            f.write(text.replace('start_wait: 0', 'start_wait: 2'))
+        p = subprocess.Popen([sys.executable, MATE, 'start', '-d'], env=self.w.env, cwd=self.here,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.assertTrue(wait_for(lambda: 'mate' in self.w.windows()['work']))
+        self.assertEqual(self.w.run('stop').returncode, 0)
+        out, err = p.communicate(timeout=20)
+        self.assertEqual(p.returncode, 1)
+        self.assertIn('mate stop', err)
+        self.assertNotIn('not running', err + self.w.log())
+        self.assertEqual(self.w.typed(), ['/exit'])
+
     def test_resume_where_the_agent_exits_at_once_types_nothing_and_ends_with_1(self):
         # the watch stays on and the window is closed: the unit's next restart tries again, then OnFailure= says it
         self.w.put_state({'on': True, 'since': time.time() - 60, 'issues': [], 'autonomy': 'recommend', 'pid': None})
@@ -182,6 +217,36 @@ class InFront(unittest.TestCase):
             os.waitpid(pid, 0)
             os.close(fd)
             shutil.rmtree(d)
+
+    def test_a_shell_started_by_the_shell_is_not_the_agent(self):
+        # review f1: a start-up file that starts another shell without exec
+        pid, fd = pty.fork()
+        if pid == 0:
+            os.execvp('bash', ['bash', '--norc', '--noprofile', '-i'])
+        inner = None
+        try:
+            self.assertTrue(wait_for(lambda: mate.in_front(pid) is False))
+            os.write(fd, b'bash --norc\n')
+            kids = f'/proc/{pid}/task/{pid}/children'
+
+            def child():
+                with open(kids) as f:
+                    return f.read().split()
+            self.assertTrue(wait_for(child))
+            inner = int(child()[0])
+
+            def shell():
+                with open(f'/proc/{inner}/cmdline', 'rb') as f:
+                    return f.read() == b'bash\0--norc\0'
+            self.assertTrue(wait_for(shell))
+            time.sleep(0.5)
+            self.assertIs(mate.in_front(pid), False)
+            os.write(fd, b'sleep 30\n')
+            self.assertTrue(wait_for(lambda: mate.in_front(pid) is True))
+        finally:
+            os.kill(pid, signal.SIGKILL)
+            os.waitpid(pid, 0)
+            os.close(fd)   # the terminal hangs up: what ran on it ends
 
     def test_where_it_cannot_be_told(self):
         self.assertIsNone(mate.in_front(0))
