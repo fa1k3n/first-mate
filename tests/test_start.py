@@ -124,6 +124,22 @@ class Start(unittest.TestCase):
             self.assertIn('agent', self.w.log())
         self.start()
 
+    def test_where_the_brief_ends_the_agent_at_its_question_start_ends_with_1(self):
+        # Claude Code in a folder not trusted waits at its question, "No, exit" chosen: the Enter of the brief ends it
+        r = self.w.run('start', '-d', FAKE_AGENT_ASKS=REFUSES)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn(REFUSES, r.stderr)
+        self.assertEqual(len(self.w.typed()), 1)   # the brief, to the question; nothing to the shell after it
+        self.assertEqual(self.w.windows(), {'work': ['bash']})
+        self.assertFalse(self.w.state()['on'])
+
+    def test_resume_where_the_brief_ends_the_agent_at_its_question_ends_with_1(self):
+        self.w.put_state({'on': True, 'since': time.time() - 60, 'issues': [], 'autonomy': 'recommend', 'pid': None})
+        r = self.w.run('start', '--resume', FAKE_AGENT_ASKS=REFUSES, timeout=10)
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(self.w.windows(), {'work': ['bash']})
+        self.assertTrue(self.w.state()['on'])
+
     def test_resume_where_the_agent_exits_at_once_types_nothing_and_ends_with_1(self):
         # the watch stays on and the window is closed: the unit's next restart tries again, then OnFailure= says it
         self.w.put_state({'on': True, 'since': time.time() - 60, 'issues': [], 'autonomy': 'recommend', 'pid': None})

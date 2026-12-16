@@ -6,7 +6,8 @@ As the real one, it acts on the server that $TMUX names where that is set (as in
 its socket folder: then the sessions are windows.json in the folder of $TMUX's socket path, another server.
 
 The agent runs in a window until /exit is typed there; with $FAKE_AGENT_EXITS set it ends at once, says that text, and
-its shell is what the window shows."""
+its shell is what the window shows. With $FAKE_AGENT_ASKS set it waits at a question that takes no text and whose
+answer to Enter is to exit, as Claude Code's whether the folder is trusted: it ends at the first Enter, with that text."""
 import json
 import os
 import sys
@@ -43,7 +44,7 @@ def main(a):
     cmd = a[0] if a else ''
     if cmd in ('new-session', 'new-window') and os.path.exists(EXITED):
         os.remove(EXITED)
-    if cmd == 'send-keys' and a[-1] == '/exit':
+    if cmd == 'send-keys' and (a[-1] == '/exit' or os.environ.get('FAKE_AGENT_ASKS') and a[3:] == ['Enter']):
         open(EXITED, 'w').close()
     if cmd == 'has-session':
         return 0 if opt(a, '-t') in s else 1
@@ -79,7 +80,7 @@ def main(a):
             # no process has the pid 0: what runs is told by the command's name
             print(a[-1].replace('#{pane_pid}', '0').replace('#{pane_current_command}', 'bash' if shell else 'claude'))
         if cmd == 'capture-pane':
-            print('$ claude --model opus\n' + os.environ.get('FAKE_AGENT_EXITS', '') + '\n$\n\n')
+            print('$ claude --model opus\n' + (os.environ.get('FAKE_AGENT_EXITS') or os.environ.get('FAKE_AGENT_ASKS', '')) + '\n$\n\n')
         return 0
     print(f'fake tmux: not known: {a}', file=sys.stderr)
     return 1
