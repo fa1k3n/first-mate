@@ -693,14 +693,44 @@ def open_window(settings, folder):
     return r.returncode == 0
 
 
+def group_of(pid):
+    """The process group of the process, and the one in front on its terminal."""
+    with open(f'/proc/{pid}/stat') as f:
+        x = f.read().rsplit(')', 1)[-1].split()
+    return int(x[2]), int(x[5])
+
+
+def alone(pid):
+    """No other process is in the group that pid leads."""
+    for p in os.listdir('/proc'):
+        try:
+            if p.isdigit() and int(p) != pid and group_of(p)[0] == pid:
+                return False
+        except (OSError, IndexError, ValueError):   # it ended meanwhile
+            pass
+    return True
+
+
+def waits(args):
+    """The command line is of a shell with no script and no command."""
+    if os.path.basename(args[0]).lstrip('-') not in SHELLS:
+        return False
+    rest = iter(args[1:])
+    for x in rest:
+        if x in ('--rcfile', '--init-file', '-o', '+o', '-O', '+O'):
+            next(rest, None)   # its value
+        elif not x.startswith(('-', '+')):
+            return False
+    return True
+
+
 def in_front(pid):
     """Whether something runs in front of the shell pid on its terminal; None where it cannot be told. The name of the
     command does not tell: an agent that is a shell script is named as the shell is. A shell in front with no script
-    and no command (a start-up file may start one) is a shell that waits, not the agent."""
+    and no command (a start-up file may start one) is a shell that waits, not the agent; but one that is not
+    alone in its group runs something: a subshell has the command line of its shell."""
     try:
-        with open(f'/proc/{pid}/stat') as f:
-            x = f.read().rsplit(')', 1)[-1].split()
-        group, front = int(x[2]), int(x[5])
+        group, front = group_of(pid)
     except (OSError, IndexError, ValueError):
         return None
     if front <= 0:
@@ -712,7 +742,7 @@ def in_front(pid):
             args = f.read().decode('utf-8', 'replace').rstrip('\0').split('\0')
     except OSError:
         return True
-    return os.path.basename(args[0]).lstrip('-') not in SHELLS or any(not x.startswith('-') for x in args[1:])
+    return not (waits(args) and alone(front))
 
 
 def agent_runs(settings):
@@ -1021,15 +1051,15 @@ def brief(settings):
 
 def not_started(settings, why):
     """Says why, with the window's last lines, and closes the window, so that the next start is not refused.
-    Where the watch is off by now, mate stop ended the agent, and that is what is said."""
-    if not load().get('on'):
-        say('start: ended by mate stop')
-        return False
+    Where the watch is off by now, mate stop ended it, and that is what is said."""
     there = window_there(settings)   # tmux takes a name's beginning too: without it, mate-x would be read and closed
     tail = pane_tail(settings) if there else []
-    say(f'start: {why}. The window is closed'
-        + ('; its last lines:\n' + '\n'.join(f'  {x}' for x in tail) if tail else ''))
-    log(f'start: {why}')
+    if not load().get('on'):
+        say('start: ended by mate stop')
+    else:
+        say(f'start: {why}. The window is closed'
+            + ('; its last lines:\n' + '\n'.join(f'  {x}' for x in tail) if tail else ''))
+        log(f'start: {why}')
     if there:
         tmux('kill-window', '-t', target(settings))
     return False
