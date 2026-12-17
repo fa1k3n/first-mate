@@ -10,7 +10,7 @@ import sys
 import time
 import unittest
 
-from helpers import MATE, World
+from helpers import MATE, REPO, World, posted
 from test_commands import alive, wait_for
 
 HOST = socket.gethostname()
@@ -18,12 +18,11 @@ UNITS = ['first-mate.service', 'first-mate-check.timer']
 
 
 def message(call):
-    a = call['args']
-    return a[a.index('--data-raw') + 1]
+    return posted(call)['message']
 
 
 def title(call):
-    return next(x for x in call['args'] if x.startswith('Title: '))
+    return posted(call)['title']
 
 
 class Boot(unittest.TestCase):
@@ -199,6 +198,33 @@ class Boot(unittest.TestCase):
         self.assertIn(HOST, m)
         self.assertRegex(m, r'since \d{4}-\d\d-\d\d \d\d:\d\d')
         self.assertIn('no change', m)   # the last check, from the log
+        self.assertEqual(posted(call)['url'], f'https://github.com/{REPO}/pulls')
+
+    def write_log(self, *lines):
+        os.makedirs(os.path.dirname(self.w.state_path()), exist_ok=True)
+        with open(os.path.join(os.path.dirname(self.w.state_path()), 'log'), 'w') as f:
+            f.writelines(x + '\n' for x in lines)
+
+    def test_stopped_is_one_line_the_reason_first_and_the_newest_of_the_log_kept(self):
+        self.w.put_state({'on': True, 'since': time.time() - 7200, 'pid': None})
+        self.write_log(*(f'line {i}' for i in range(9)))
+        self.assertEqual(self.w.run('stopped').returncode, 0)
+        m = message(self.w.curl_calls()[0])
+        self.assertEqual(m, ' '.join(m.split()))
+        self.assertTrue(m.startswith(f'The First Mate stopped, and its restarts are spent. On {HOST}, on since '), m)
+        self.assertLess(m.index('the unit failed'), m.index('line 8'))   # stopped writes a line itself
+        self.assertLess(m.index('line 8'), m.index('line 5'))
+        self.assertNotIn('line 4', m)
+
+    def test_a_long_log_is_cut_to_what_bosun_takes(self):
+        self.w.put_state({'on': True, 'since': time.time() - 7200, 'pid': None})
+        self.write_log(*['\U0001f6a2"\\\x1b' * 200] * 5)
+        self.assertEqual(self.w.run('stopped').returncode, 0)
+        m = message(self.w.curl_calls()[0])
+        self.assertIn(len(m), (499, 500))   # a space before the … is dropped
+        self.assertTrue(m.endswith('…'))
+        self.assertTrue(m.startswith('The First Mate stopped'), m)
+        self.assertNotIn('\x1b', m)
 
     def test_stopped_says_since_when_the_watch_is_on_and_since_when_this_run(self):
         now = time.time()
@@ -245,6 +271,8 @@ class Boot(unittest.TestCase):
         calls = [c for c in self.w.curl_calls() if 'window' in title(c)]
         self.assertEqual(len(calls), 1, self.w.curl_calls())
         self.assertIn(HOST, message(calls[0]))
+        self.assertNotIn('\n', message(calls[0]))
+        self.assertEqual(posted(calls[0])['url'], f'https://github.com/{REPO}/pulls')
         self.assertRegex(message(calls[0]), r'since \d{4}-\d\d-\d\d \d\d:\d\d')
 
     def test_the_log_holds_the_start_the_checks_and_the_stop(self):
@@ -271,6 +299,8 @@ class Boot(unittest.TestCase):
         (call,) = self.w.curl_calls()
         self.assertIn(HOST, title(call))
         self.assertIn('missed', title(call))
+        self.assertNotIn('\n', message(call))
+        self.assertEqual(posted(call)['url'], f'https://github.com/{REPO}/pulls')
         self.assertIn(['--user', 'restart', 'first-mate.service'], self.w.systemd_calls())
 
     def test_overdue_sends_one_message_across_restarts_that_make_no_check(self):

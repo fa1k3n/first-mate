@@ -2,8 +2,8 @@
 """First Mate: keeps one person's watch while they are away.
 
 An agent runs in the tmux window "mate" with the person's brief; beside it the watcher looks at the forge with gh every
-interval and types each change into that window as one line, "[mate] <what changed>". Where an ntfy topic is set, what
-waits for the person is also pushed to their phone. The topic is a secret: it is never printed.
+interval and types each change into that window as one line, "[mate] <what changed>". Where a Bosun is set, what waits
+for the person is also pushed to their phone through it. Bosun's token is a secret: it is never printed.
 
 What a check reads, of each repository of the settings:
 - the open pull requests: draft or not, mergeable (CONFLICTING), the checks' state, an approval by the bot account;
@@ -44,6 +44,7 @@ import socket
 import subprocess
 import sys
 import time
+import unicodedata
 
 PREFIX = '[mate] '
 WINDOW = 'mate'
@@ -61,6 +62,24 @@ LOG_SAID = 5          # lines of the log a message quotes
 PANE_SAID = 8         # lines of the window quoted where the agent did not start
 SETTLE = 2            # seconds more than start_wait an agent not running yet is looked for
 TAKEN = 5             # seconds at most (and no more than start_wait) the agent is looked at once the brief is typed
+TITLE_MAX = 120       # characters Bosun takes in a notice's title
+MESSAGE_MAX = 500     # and in its message, each one line of plain text
+BODY_MAX = 4096       # bytes it takes in all
+CONNECT_WAIT = 5      # seconds at most to reach Bosun
+PUSH_WAIT = 40        # seconds at most for a push: Bosun answers within 30
+# What Bosun answered to a push, in words of ours: the answer's own, and curl's, are never shown. Only 200 is a success.
+ANSWERS = {
+    '301': 'a redirect, which is not followed; set bosun_url to the address it ends at',
+    '400': 'it is not a notice Bosun takes: it needs a title, a message and an https address',
+    '401': 'the bosun_token is not right',
+    '403': 'that Bosun has no token set, so it takes no push',
+    '404': 'no Bosun that takes pushes is at bosun_url',
+    '409': 'no browser has notifications turned on in Bosun',
+    '413': 'the title, the message and the url are too long',
+    '500': 'Bosun cannot push; see its log',
+    '503': 'every push that Bosun sent failed',
+}
+ANSWERS.update(dict.fromkeys(('302', '303', '307', '308'), ANSWERS['301']))
 SHELLS = ('bash', 'sh', 'dash', 'zsh', 'fish', 'ksh')
 
 # What the agent may do without asking: each level, what it does, and a short form for mate status.
@@ -177,11 +196,19 @@ def _value(v, n):
 
 def parse_yaml(text):
     """A flat YAML subset: "key: scalar", "key: [a, b]", and "key:" followed by "  - a" lines; comments. Anything
-    else is refused with its line, never its value."""
-    out, block, opened = {}, None, {}
+    else is refused with its line, never its value. Of the old keys only their being there is kept, whatever is written
+    in them or hangs under them."""
+    out, block, opened, old = {}, None, {}, False
     for n, raw in enumerate(text.split('\n'), 1):
         line = raw.rstrip()
         if not line.strip() or line.lstrip().startswith('#'):
+            continue
+        if old and (line[0] in ' \t' or ITEM.match(line)):
+            continue
+        m = OLD_KEY.match(line)
+        old = bool(m)
+        if old:
+            out[m.group(1)], block = None, None
             continue
         if '\t' in line[:len(line) - len(line.lstrip())]:
             raise SettingsError(f'line {n}: a tab in the indentation')
@@ -216,10 +243,14 @@ def parse_yaml(text):
 REPO = re.compile(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$')
 ACCOUNT = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.\[\]-]*$')
 SESSION = re.compile(r'[A-Za-z0-9_-]+$')
-TOPIC = re.compile(r'[A-Za-z0-9_-]{1,64}$')
-SERVER = re.compile(r'https?://[^\s/]+(/\S*)?$')
+# an address with no user, query or fragment, and nothing that curl's config would misread
+SERVER = re.compile(r'https?://([A-Za-z0-9._-]+|\[[0-9A-Fa-f:.]+\])(:[0-9]{1,5})?(/[A-Za-z0-9._~%+=,/-]*)?$')
+# printable ASCII but the space, " and \: what a header and curl's config hold safely
+TOKEN = re.compile(r'[!#-\[\]-~]{1,1024}$')
 DEFAULTS = {'interval': 4, 'autonomy': 'recommend', 'tmux_session': 'mate', 'start_wait': 15,
-            'workdir': None, 'ntfy_server': 'https://ntfy.sh', 'ntfy_topic': None}
+            'workdir': None, 'bosun_url': None, 'bosun_token': None}
+OLD_KEYS = ('ntfy_server', 'ntfy_topic')   # read over, and said once that they are no longer used
+OLD_KEY = re.compile(rf'({"|".join(OLD_KEYS)}):')
 REQUIRED = ('repositories', 'owner', 'bot', 'agent', 'brief')
 KNOWN = set(REQUIRED) | set(DEFAULTS)
 
@@ -245,10 +276,8 @@ def _word(d, k, pattern, what):
     return v
 
 
-def read_settings(path=None):
-    """The settings, checked and with their defaults; SettingsError where the file is missing or wrong. No message
-    says a value: the topic is a secret."""
-    path = path or config_path()
+def read_file(path):
+    """The settings file as it is written, not checked; SettingsError where it is missing or not understood."""
     try:
         with open(path, encoding='utf-8') as f:
             text = f.read()
@@ -257,7 +286,17 @@ def read_settings(path=None):
     except (OSError, UnicodeDecodeError) as e:
         raise SettingsError(f'{path}: cannot be read ({type(e).__name__})')
     try:
-        d = parse_yaml(text)
+        return parse_yaml(text)
+    except SettingsError as e:
+        raise SettingsError(f'{path}: {e}')
+
+
+def read_settings(path=None):
+    """The settings, checked and with their defaults; SettingsError where the file is missing or wrong. No message
+    says a value: Bosun's token is a secret. The old keys are not in them."""
+    path = path or config_path()
+    d = {k: v for k, v in read_file(path).items() if k not in OLD_KEYS}
+    try:
         for k in d:
             if k not in KNOWN:
                 raise SettingsError(f'{k}: not a setting ({", ".join(sorted(KNOWN))})')
@@ -291,10 +330,12 @@ def read_settings(path=None):
             if not isinstance(f, str) or not os.path.isabs(os.path.expanduser(f)):
                 raise SettingsError('workdir: the full path of one folder')
             s['workdir'] = os.path.expanduser(f)
-        if 'ntfy_server' in d:
-            s['ntfy_server'] = _word(d, 'ntfy_server', SERVER, 'an http or https address').rstrip('/')
-        if 'ntfy_topic' in d:
-            _word(d, 'ntfy_topic', TOPIC, 'one word of letters, digits, _ and - (the value is not shown)')
+        if 'bosun_url' in d:
+            s['bosun_url'] = _word(d, 'bosun_url', SERVER, 'an http or https address, http://<host>:<port>, with no '
+                                                           'user, quote, backslash, space, ? or #').rstrip('/')
+        if 'bosun_token' in d:
+            _word(d, 'bosun_token', TOKEN, 'one word of plain characters, with no quote, backslash or space (the value '
+                                           'is not shown)')
     except SettingsError as e:
         raise SettingsError(f'{path}: {e}')
     return s
@@ -612,25 +653,61 @@ def ready(p):
 
 # ---- the push ----
 
+def one_line(s, most):
+    """The words as one line of plain text of at most so many characters, cut with an … where longer."""
+    s = ''.join({'Cc': ' ', 'Zl': ' ', 'Zp': ' ', 'Cs': '\ufffd'}.get(unicodedata.category(c), c) for c in str(s))
+    return cut(' '.join(s.split()), most)
+
+
+def cut(s, most):
+    return s if len(s) <= most else s[:most - 1].rstrip() + '…'
+
+
+def notice(title, message, url):
+    """The body of a push, as Bosun takes it: the title and the message one line each, cut to its limits, and the
+    message further where the whole has too many bytes. The url is left as it is: a wrong one is Bosun's to refuse."""
+    title, message = one_line(title, TITLE_MAX), one_line(message, MESSAGE_MAX)
+    while True:
+        # UTF-8 as it is, as an escape takes more bytes; but half a character (in a url) only an escape can hold
+        body = json.dumps({'title': title, 'message': message, 'url': url}, ensure_ascii=False,
+                          separators=(',', ':')).encode('utf-8', 'backslashreplace')
+        if len(body) <= BODY_MAX or len(message) < 2:
+            return body
+        message = cut(message, len(message) - 1)
+
+
 def push(settings, title, message, url):
-    """One push through ntfy: (True, '') or (False, why). The address with the topic goes to curl on its standard
-    input, never on its command line, and curl's own words are never shown."""
-    if not settings.get('ntfy_topic'):
-        return False, 'no ntfy_topic is set in the settings'
-    one = lambda s: ' '.join(str(s).split())  # noqa: E731  a header is one line
-    cfg = 'url = "%s/%s"\n' % (settings['ntfy_server'], settings['ntfy_topic'])
-    args = ['curl', '-fsS', '-o', '/dev/null', '--max-time', '15', '-K', '-', '-H', f'Title: {one(title)}',
-            '-H', 'Tags: robot']
-    if url:
-        args += ['-H', f'Click: {one(url)}']
-    args += ['--data-raw', str(message)]   # never --data-binary: a message that starts with @ would name a file
+    """One push through Bosun: (True, '') or (False, why). The address, the token and the words go to curl in a config
+    on its standard input, never on its command line. No redirect is followed, as the token would go with it, and no
+    ~/.curlrc is read (-q), as it could ask for that."""
+    if not settings.get('bosun_url'):
+        return False, 'no Bosun is set (bosun_url in the settings); nothing is pushed'
+    if not settings.get('bosun_token'):
+        return False, 'no bosun_token is set in the settings; nothing is pushed'
+    quoted = lambda b: b'"' + b.replace(b'\\', b'\\\\').replace(b'"', b'\\"') + b'"'  # noqa: E731
+    # data-raw, never data: one that starts with @ would name a file. JSON has no line break of its own to escape.
+    cfg = b''.join(k + b' = ' + quoted(v) + b'\n' for k, v in (
+        (b'url', f"{settings['bosun_url']}/api/notify".encode()),
+        (b'header', f"Authorization: Bearer {settings['bosun_token']}".encode()),
+        (b'header', b'Content-Type: application/json'),
+        (b'data-raw', notice(title, message, url))))
+    args = ['curl', '-q', '-sS', '--globoff', '-o', '/dev/null', '-w', '%{http_code}', '--connect-timeout',
+            str(CONNECT_WAIT), '--max-time', str(PUSH_WAIT), '-K', '-']
     try:
-        r = subprocess.run(args, input=cfg, capture_output=True, text=True, timeout=30)
+        r = subprocess.run(args, input=cfg, capture_output=True, timeout=PUSH_WAIT + 5)
     except (OSError, subprocess.TimeoutExpired) as e:
         return False, f'the push failed ({type(e).__name__})'
-    if r.returncode != 0:
-        return False, f'the push failed (curl exit {r.returncode})'
-    return True, ''
+    status = r.stdout.decode('ascii', 'replace')
+    if status == '200':   # it says that a browser took it, whatever came of the rest of the answer
+        return True, ''
+    if re.match(r'[1-9][0-9]{2}$', status):
+        return False, f"the push failed: {ANSWERS.get(status, 'not an answer of Bosun that mate knows')} ({status})"
+    return False, f'the push failed: Bosun gave no answer (curl exit {r.returncode})'
+
+
+def pulls(settings):
+    """The address a push opens where it is of no one pull request: those of the first repository."""
+    return f"https://github.com/{settings['repositories'][0]}/pulls"
 
 
 def host():
@@ -638,14 +715,14 @@ def host():
 
 
 def stopped_message(st, why):
-    """What a message that it stopped says: why, the host, since when it ran, and the last lines of its log."""
+    """What a message that it stopped says: why, the host, since when it ran, and the last lines of its log, the newest
+    first, as what is too long for a push is cut at its end."""
     since, started = st.get('since'), st.get('started')
     ran = f"on since {when(since)}" if since else 'on since a time not known'
     if since and started and started - since > 60:
         ran += f", this run since {when(started)}"
-    lines = log_tail()
-    return (f"{why} On {host()}, {ran}."
-            + ('\nLast lines of its log:\n' + '\n'.join(lines) if lines else ''))
+    lines = ' | '.join(log_tail()[::-1])
+    return f'{why} On {host()}, {ran}.' + (f' Last lines of its log, newest first: {lines}' if lines else '')
 
 
 # ---- tmux ----
@@ -785,7 +862,7 @@ def close_window(settings, limit=60):
 
 def check(settings, window, now):
     """Check now: the lines to send, each without its prefix; the state is written. What waits for the person is
-    pushed where a topic is set."""
+    pushed where a Bosun is set."""
     pushes = []
     with Lock():
         st = load()
@@ -810,7 +887,8 @@ def check(settings, window, now):
         if not window:
             if not st.get('gone_pushed'):   # once, until the window is back
                 pushes.append(('First Mate: window gone',
-                               stopped_message(st, f'The window {WINDOW} is not there; changes wait for it.'), ''))
+                               stopped_message(st, f'The window {WINDOW} is not there; changes wait for it.'),
+                               pulls(settings)))
                 st['gone_pushed'] = True
             st['result'] = f'the window {WINDOW} is not there: nothing sent' + (
                 f' ({len(lines)} waiting)' if lines else '')
@@ -823,7 +901,7 @@ def check(settings, window, now):
             if lines:
                 st['last'] = {'t': now, 'lines': [PREFIX + x for x in lines]}
         failed = []
-        if settings.get('ntfy_topic'):
+        if settings.get('bosun_url'):
             for p in pushes:
                 ok, why = push(settings, *p)
                 if not ok:
@@ -1278,7 +1356,7 @@ def cmd_stopped(settings):
     if said('stopped') == key:
         return 0
     ok, why = push(settings, f'First Mate stopped on {host()}',
-                   stopped_message(st, 'The First Mate stopped, and its restarts are spent.'), '')
+                   stopped_message(st, 'The First Mate stopped, and its restarts are spent.'), pulls(settings))
     if not ok:
         say(f'stopped: {why}')
         return 1
@@ -1297,10 +1375,23 @@ def said(name):
 
 def say_once(name, key):
     try:
+        os.makedirs(state_dir(), mode=0o700, exist_ok=True)
         with open(os.path.join(state_dir(), name), 'w') as f:
             f.write(key)
     except OSError:
         pass
+
+
+def say_old_keys():
+    """Once ever, that the old keys a settings file still has are no longer used. Their values are never said."""
+    if said('old-keys'):
+        return
+    there = read_file(config_path())
+    there = [k for k in OLD_KEYS if k in there]
+    if there:
+        say(f"the settings have {' and '.join(there)}, no longer used: pushes go through Bosun (bosun_url, "
+            f"bosun_token)")
+        say_once('old-keys', 'said')
 
 
 def cmd_overdue(settings, unit):
@@ -1319,7 +1410,7 @@ def cmd_overdue(settings, unit):
     if said('overdue') != key:
         ok, why = push(settings, f'First Mate missed its checks on {host()}', stopped_message(
             st, f"No check since {when(last) if last else 'its start'}, more than {MISSED} intervals of {n} "
-                f"minutes; it is restarted."), '')
+                f"minutes; it is restarted."), pulls(settings))
         if ok:
             say_once('overdue', key)
         else:
@@ -1364,6 +1455,9 @@ def main(argv):
         return cmd_disable()
     try:
         settings = read_settings()
+        # not used up by the commands that the units and mate start -d run, which nobody reads
+        if cmd in ('start', 'stop', 'status', 'check', 'notify') and '--resume' not in rest:
+            say_old_keys()
     except SettingsError as e:
         say(str(e))
         return 2

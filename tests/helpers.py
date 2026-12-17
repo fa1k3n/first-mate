@@ -4,6 +4,7 @@ import importlib.machinery
 import importlib.util
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -13,7 +14,8 @@ import time
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 MATE = os.path.join(ROOT, 'mate')
 FAKES = os.path.join(ROOT, 'tests', 'fakes')
-TOPIC = 'example-topic'
+BOSUN = 'http://bosun.example:8484'
+TOKEN = 'example-token+/=.~'
 REPO = 'example/repo'
 OTHER = 'example/other'
 
@@ -29,7 +31,8 @@ agent:
 tmux_session: work
 brief: ~/brief.md
 start_wait: 0
-ntfy_topic: {TOPIC}
+bosun_url: {BOSUN}
+bosun_token: {TOKEN}
 """
 
 
@@ -49,6 +52,25 @@ def pr(n, mergeable='MERGEABLE', draft=True, checks=('SUCCESS',), approved=False
 
 def comment(i, login, body, at, repo=REPO, n=7):
     return {'id': i, 'login': login, 'body': body, 'url': f'https://github.com/{repo}/issues/{n}#c{i}', 'at': at}
+
+
+def curl_config(text):
+    r"""What curl reads in a config of lines `name = "value"`, by its manual: in quotes, \\, \", \t, \n, \r and \v are
+    escapes, and a backslash before any other letter is dropped. A list of (name, value)."""
+    out = []
+    for line in text.rstrip('\n').split('\n'):
+        m = re.fullmatch(r'([a-z-]+) = "((?:[^"\\]|\\.)*)"', line)
+        if not m:
+            raise AssertionError(f'not a line of a curl config: {line!r}')
+        out.append((m.group(1), re.sub(r'\\(.)', lambda x: {'t': '\t', 'n': '\n', 'r': '\r', 'v': '\v'}.get(
+            x.group(1), x.group(1)), m.group(2))))
+    return out
+
+
+def posted(call):
+    """What a call of curl posts: its body, read as JSON."""
+    (body,) = [v for k, v in curl_config(call['stdin']) if k == 'data-raw']
+    return json.loads(body)
 
 
 class World:
@@ -108,6 +130,17 @@ class World:
         """The folder of each window opened (-c), in order; None where none was named."""
         return [c[c.index('-c') + 1] if '-c' in c else None for c in self.tmux_calls()
                 if c[0] in ('new-window', 'new-session')]
+
+    def drop_conf(self, key):
+        """The settings without this key."""
+        with open(self.conf) as f:
+            lines = f.readlines()
+        with open(self.conf, 'w') as f:
+            f.writelines(x for x in lines if not x.startswith(f'{key}:'))
+
+    def posts(self):
+        """What was posted to Bosun, in order: each its title, message and url."""
+        return [posted(c) for c in self.curl_calls()]
 
     def set_gh(self, table):
         with open(self.gh_table, 'w') as f:
