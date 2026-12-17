@@ -122,7 +122,7 @@ class Watch(unittest.TestCase):
 
     # ---- review of PR #2 ----
     def titles(self):
-        return [a for c in self.w.curl_calls() for a in c['args'] if a.startswith('Title: ')]
+        return [p['title'] for p in self.w.posts()]
 
     def test_f1_a_failed_check_is_not_tried_again_before_the_interval(self):
         self.begin()
@@ -136,19 +136,34 @@ class Watch(unittest.TestCase):
         self.check({}, window=False)
         self.check({'fail': 1}, window=False)
         self.check({}, window=False)
-        self.assertEqual(self.titles(), ['Title: First Mate: window gone'])
+        self.assertEqual(self.titles(), ['First Mate: window gone'])
         self.check({}, window=True)
         self.check({}, window=False)
-        self.assertEqual(self.titles(), ['Title: First Mate: window gone'] * 2)
+        self.assertEqual(self.titles(), ['First Mate: window gone'] * 2)
 
     def test_f5_a_ready_pr_is_pushed_while_the_window_is_gone_and_once(self):
         self.begin()
         self.check({'prs': {REPO: [pr(3)]}})
         table = {'prs': {REPO: [pr(3, draft=False, approved=True)]}}
         self.check(table, window=False)
-        self.assertIn(f'Title: Ready: {REPO}#3', self.titles())
+        self.assertIn(f'Ready: {REPO}#3', self.titles())
         self.check(table, window=True)
-        self.assertEqual(self.titles().count(f'Title: Ready: {REPO}#3'), 1)
+        self.assertEqual(self.titles().count(f'Ready: {REPO}#3'), 1)
+
+    # ---- Bosun (#8) ----
+    def test_with_no_bosun_a_check_pushes_nothing_and_says_no_failure(self):
+        self.begin()
+        self.settings.update(bosun_url=None, bosun_token=None)
+        self.check({}, window=False)
+        self.assertEqual(self.w.curl_calls(), [])
+        self.assertEqual(mate.load()['result'], 'the window mate is not there: nothing sent')
+
+    def test_with_a_bosun_and_no_token_the_watch_goes_on_and_says_it(self):
+        self.begin()
+        self.settings.update(bosun_token=None)
+        self.check({}, window=False)
+        self.assertEqual(self.w.curl_calls(), [])
+        self.assertIn('bosun_token', mate.load()['result'])
 
 
 if __name__ == '__main__':

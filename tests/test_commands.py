@@ -6,7 +6,9 @@ import sys
 import time
 import unittest
 
-from helpers import MATE, REPO, TOPIC, World, comment, pr
+from helpers import BOSUN, MATE, REPO, TOKEN, World, comment, curl_config, load_mate, pr
+
+mate = load_mate()
 
 
 def alive(pid):
@@ -190,35 +192,124 @@ class Commands(unittest.TestCase):
         self.assertEqual(self.run_mate('dance').returncode, 2)
         self.assertEqual(self.run_mate().returncode, 2)
 
-    # ---- the push, and the topic kept secret ----
-    def test_notify_pushes_with_the_topic_on_standard_input_only(self):
-        r = self.run_mate('notify', 'Decide: #7', 'which way', 'https://example.org/7')
+    # ---- the push through Bosun, and the token kept secret (#8) ----
+    def notify(self, *args, **extra):
+        return self.run_mate('notify', *(args or ('Decide: #7', 'which way', 'https://example.org/7')), **extra)
+
+    def test_notify_posts_to_bosun_with_all_of_it_on_standard_input(self):
+        r = self.notify()
         self.assertEqual(r.returncode, 0, r.stderr)
         (call,) = self.w.curl_calls()
-        self.assertIn(f'https://ntfy.sh/{TOPIC}', call['stdin'])
-        self.assertNotIn(TOPIC, ' '.join(call['args']))
-        self.assertIn('Title: Decide: #7', call['args'])
-        self.assertIn('Click: https://example.org/7', call['args'])
-        self.assertIn('which way', call['args'])
+        cfg = curl_config(call['stdin'])
+        self.assertEqual([v for k, v in cfg if k == 'url'], [f'{BOSUN}/api/notify'])
+        headers = [v for k, v in cfg if k == 'header']
+        self.assertIn(f'Authorization: Bearer {TOKEN}', headers)
+        self.assertIn('Content-Type: application/json', headers)
+        self.assertEqual(self.w.posts(), [{'title': 'Decide: #7', 'message': 'which way',
+                                           'url': 'https://example.org/7'}])
+        args = ' '.join(call['args'])
+        for x in (TOKEN, 'bosun', 'Decide', 'which', 'example.org'):
+            self.assertNotIn(x, args)
 
-    def test_notify_without_a_topic_is_refused(self):
-        with open(self.w.conf) as f:
-            text = f.read()
-        with open(self.w.conf, 'w') as f:
-            f.write(text.replace(f'ntfy_topic: {TOPIC}\n', ''))
-        r = self.run_mate('notify', 't', 'm', 'u')
+    def test_notify_follows_no_redirect_and_waits_for_bosuns_30_seconds(self):
+        self.notify()
+        a = self.w.curl_calls()[0]['args']
+        self.assertEqual(a[0], '-q')   # no ~/.curlrc, which could ask for -L, or for a log with the token
+        self.assertFalse({'-L', '--location', '--location-trusted'} & set(a))
+        self.assertGreater(int(a[a.index('--max-time') + 1]), 30)
+        self.assertLessEqual(int(a[a.index('--connect-timeout') + 1]), 10)
+
+    def test_the_words_arrive_as_they_are(self):
+        for words in ('@owner which way', 'a "quoted" \\ back\\nslash', "it's %41 {a,b} [1-3] $HOME",
+                      'nämn – 船 \U0001f6a2'):
+            self.assertEqual(self.notify(words, words, 'https://example.org/"\\').returncode, 0)
+            self.assertEqual(self.w.posts()[-1], {'title': words, 'message': words, 'url': 'https://example.org/"\\'})
+
+    def test_the_words_are_made_one_line_and_cut_to_what_bosun_takes(self):
+        self.assertEqual(self.notify('a\nb\x1b\u2028c ', 'x\r\n\ty ' + '\udce5', 'https://example.org/').returncode, 0)
+        self.assertEqual(self.w.posts()[-1], {'title': 'a b c', 'message': 'x y \ufffd', 'url': 'https://example.org/'})
+        self.notify('t' * 120, 'm' * 500, 'https://example.org/')
+        self.assertEqual(self.w.posts()[-1], {'title': 't' * 120, 'message': 'm' * 500, 'url': 'https://example.org/'})
+        url = 'https://example.org/' + 'u' * 2000
+        self.notify('\U0001f6a2' * 121, '\U0001f6a2' * 501, url)
+        p = self.w.posts()[-1]
+        self.assertEqual(p['title'], '\U0001f6a2' * 119 + '…')
+        self.assertTrue(p['message'].endswith('\U0001f6a2…'))
+        self.assertGreater(len(p['message']), 300)
+        self.assertEqual(p['url'], url)
+        (body,) = [v for k, v in curl_config(self.w.curl_calls()[-1]['stdin']) if k == 'data-raw']
+        self.assertLessEqual(len(body.encode()), 4096)
+
+    def test_only_200_is_a_success_and_the_others_are_said_in_mates_words(self):
+        for status, words in (('400', 'https'), ('401', 'bosun_token'), ('403', 'token'), ('404', 'bosun_url'),
+                              ('409', 'no browser'), ('413', 'too long'), ('500', 'Bosun'), ('503', 'every push'),
+                              ('201', '201'), ('302', 'redirect'), ('418', '418')):
+            r = self.notify(FAKE_CURL_STATUS=status)
+            self.assertEqual((r.returncode, r.stdout), (1, ''), status)
+            self.assertIn(words, r.stderr)
+            self.assertIn(status, r.stderr)
+            self.assertNotIn("curl's own words", r.stderr)
+        r = self.notify(FAKE_CURL_FAIL='1')
         self.assertEqual(r.returncode, 1)
+        self.assertIn('curl exit 7', r.stderr)
+        self.assertNotIn("curl's own words", r.stderr)
+
+    def test_a_wrong_url_is_bosuns_to_refuse(self):
+        r = self.notify('t', 'm', 'u', FAKE_CURL_STATUS='400')
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(self.w.posts(), [{'title': 't', 'message': 'm', 'url': 'u'}])
+
+    def test_notify_with_no_bosun_says_so_and_pushes_nothing(self):
+        self.w.drop_conf('bosun_url')
+        r = self.notify()
+        self.assertEqual(r.returncode, 1)
+        self.assertIn('no Bosun is set', r.stderr)
         self.assertEqual(self.w.curl_calls(), [])
+
+    def test_notify_with_no_token_says_so_and_pushes_nothing(self):
+        self.w.drop_conf('bosun_token')
+        r = self.notify()
+        self.assertEqual(r.returncode, 1)
+        self.assertIn('no bosun_token is set', r.stderr)
+        self.assertEqual(self.w.curl_calls(), [])
+
+    # ---- the old keys (#8) ----
+    def test_the_old_keys_are_said_once_ever_and_their_values_never(self):
+        for k in mate.OLD_KEYS:
+            self.w.set_conf(f'{k}: old-secret')
+        first, second, other = self.run_mate('status'), self.run_mate('status'), self.notify()
+        self.assertEqual(len(first.stderr.splitlines()), 1, first.stderr)
+        self.assertIn('no longer used', first.stderr)
+        for k in mate.OLD_KEYS:
+            self.assertIn(k, first.stderr)
+        self.assertEqual((second.stderr, other.stderr, other.returncode), ('', '', 0))
+        for x in self.out:
+            self.assertNotIn('old-secret', x)
+
+    def test_the_old_keys_are_said_by_each_command_that_is_run_by_hand_and_by_no_other(self):
+        self.w.set_conf(f'{mate.OLD_KEYS[1]}: old')
+        marker = os.path.join(os.path.dirname(self.w.state_path()), 'old-keys')
+        for args in (['watch'], ['stopped'], ['overdue', 'first-mate.service'], ['start', '--resume']):
+            self.assertNotIn('no longer used', self.run_mate(*args).stderr, args)
+            self.assertFalse(os.path.exists(marker), args)
+        for args in (['stop'], ['status'], ['check'], ['notify', 't', 'm', 'https://example.org/'], ['start', '-d']):
+            r = self.run_mate(*args)
+            self.assertIn(mate.OLD_KEYS[1], r.stderr, args)
+            self.assertNotIn(mate.OLD_KEYS[0], r.stderr, args)
+            os.remove(marker)
+
+    def test_without_the_old_keys_nothing_is_said_of_them(self):
+        self.assertEqual(self.run_mate('status').stderr, '')
 
     def test_the_watcher_pushes_a_pr_ready_for_the_person(self):
         self.start()
         self.assertTrue(wait_for(lambda: self.w.state().get('last_check')))
         self.w.set_gh({'prs': {REPO: [pr(3, draft=False, approved=True)]}})
         self.run_mate('check')
-        titles = [a for c in self.w.curl_calls() for a in c['args'] if a.startswith('Title: ')]
-        self.assertIn(f'Title: Ready: {REPO}#3', titles)
+        self.assertIn({'title': f'Ready: {REPO}#3', 'message': 'Approved by example-bot; it waits for you.',
+                       'url': f'https://github.com/{REPO}/pull/3'}, self.w.posts())
 
-    def test_the_topic_never_appears_in_any_output_or_the_state(self):
+    def test_the_token_never_appears_in_any_output_the_state_or_the_log(self):
         self.start('5')
         self.assertTrue(wait_for(lambda: self.w.state().get('last_check')))
         self.w.set_gh({'prs': {REPO: [pr(3, draft=False, approved=True)]}})
@@ -230,9 +321,10 @@ class Commands(unittest.TestCase):
         self.run_mate('start', '--every', '99')
         self.assertTrue(any('push' in x for x in self.out), self.out)   # the failed push was said
         for x in self.out:
-            self.assertNotIn(TOPIC, x)
+            self.assertNotIn(TOKEN, x)
         with open(self.w.state_path()) as f:
-            self.assertNotIn(TOPIC, f.read())
+            self.assertNotIn(TOKEN, f.read())
+        self.assertNotIn(TOKEN, self.w.log())
 
     # ---- review of PR #2 ----
     def test_f1_the_watcher_with_gh_failing_does_not_call_gh_again_before_the_interval(self):
@@ -243,14 +335,6 @@ class Commands(unittest.TestCase):
         with open(self.w.gh_table + '.log') as f:
             calls = f.read().splitlines()
         self.assertEqual(len(calls), 1, calls[:5])
-
-    def test_f2_a_message_starting_with_at_reaches_curl_as_data(self):
-        r = self.run_mate('notify', 'Decide: #7', '@owner which way', 'https://example.org/7')
-        self.assertEqual(r.returncode, 0, r.stderr)
-        (call,) = self.w.curl_calls()
-        self.assertNotIn('--data-binary', call['args'])
-        i = call['args'].index('--data-raw')
-        self.assertEqual(call['args'][i + 1], '@owner which way')
 
     def test_f3_a_signal_during_start_wait_stops_cleanly(self):
         with open(self.w.conf) as f:

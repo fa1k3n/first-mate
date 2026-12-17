@@ -4,7 +4,7 @@ import os
 import tempfile
 import unittest
 
-from helpers import CONFIG, TOPIC, World, load_mate
+from helpers import BOSUN, CONFIG, TOKEN, World, load_mate
 
 mate = load_mate()
 
@@ -43,8 +43,8 @@ class Settings(unittest.TestCase):
         self.assertEqual(s['interval'], 4)
         self.assertEqual(s['autonomy'], 'recommend')
         self.assertEqual(s['tmux_session'], 'mate')
-        self.assertEqual(s['ntfy_server'], 'https://ntfy.sh')
-        self.assertIsNone(s['ntfy_topic'])
+        self.assertIsNone(s['bosun_url'])
+        self.assertIsNone(s['bosun_token'])
         self.assertEqual(s['agent'], ['claude'])
         self.assertEqual(s['start_wait'], 15)
         self.assertIsNone(s['workdir'])
@@ -54,7 +54,7 @@ class Settings(unittest.TestCase):
         s = mate.read_settings(self.path)
         self.assertEqual(s['agent'], ['claude', '--model', 'opus'])
         self.assertEqual(s['brief'], os.path.expanduser('~/brief.md'))
-        self.assertEqual(s['ntfy_topic'], TOPIC)
+        self.assertEqual((s['bosun_url'], s['bosun_token']), (BOSUN, TOKEN))
         self.assertEqual(s['tmux_session'], 'work')
 
     def test_the_workdir_is_expanded(self):
@@ -71,7 +71,7 @@ class Settings(unittest.TestCase):
                 'agent': '[claude]', 'brief': '/tmp/b.md'}
         bad = [('interval', '1'), ('interval', '31'), ('interval', 'four'), ('autonomy', 'all'),
                ('repositories', 'example/repo'), ('repositories', '[not-a-repo]'), ('repositories', '[]'),
-               ('agent', '[]'), ('agent', 'claude'), ('owner', '[a, b]'), ('ntfy_server', 'ftp://x'),
+               ('agent', '[]'), ('agent', 'claude'), ('owner', '[a, b]'),
                ('colour', 'blue'), ('start_wait', '-1'),
                ('workdir', 'projects/one'), ('workdir', '[/a, /b]')]
         for key, value in bad:
@@ -84,15 +84,52 @@ class Settings(unittest.TestCase):
             with self.assertRaises(mate.SettingsError, msg=f'without {key}'):
                 mate.read_settings(self.path)
 
-    def test_a_refusal_never_says_the_value(self):
-        self.write(f'repositories: [example/repo]\nowner: o\nbot: b\nagent: [c]\nbrief: /b\nntfy_topic: [{TOPIC}]\n')
+    def bosun(self, *lines):
+        """The settings of a file with these lines for Bosun."""
+        self.write(CONFIG.split('bosun_url:')[0] + ''.join(x + '\n' for x in lines))
+        return mate.read_settings(self.path)
+
+    def test_the_address_of_bosun_loses_its_trailing_slash(self):
+        for given, read in (('http://192.0.2.7:8484/', 'http://192.0.2.7:8484'),
+                            ('https://b.example', 'https://b.example'),
+                            ('https://b.example/bosun//', 'https://b.example/bosun'),
+                            ('http://[2001:db8::1]:8484', 'http://[2001:db8::1]:8484')):
+            self.assertEqual(self.bosun(f'bosun_url: {given}')['bosun_url'], read)
+
+    def test_a_wrong_address_of_bosun_is_refused_and_not_said(self):
+        for url in ('ftp://b.example', 'b.example', 'https://', 'https://secret@b.example',
+                    'https://u:secret@b.example',
+                    "'https://b.example/a\"b'", "'https://b.example/a\\b'", "'https://b.example/a b'",
+                    'https://b.example/?secret', "'https://b.example/#secret'", 'https://b.example:port',
+                    'https://b.example/å', '[https://b.example]', 'https://b.example/{a,b}'):
+            with self.assertRaises(mate.SettingsError, msg=url) as e:
+                self.bosun(f'bosun_url: {url}')
+            self.assertIn('bosun_url: an http or https address', str(e.exception))
+            self.assertNotIn('b.example', str(e.exception))
+            self.assertNotIn('secret', str(e.exception))
+
+    def test_a_token_that_a_header_or_curl_would_misread_is_refused_and_not_said(self):
+        for token in ("'secret one'", "'secret\"one'", "'secret\\one'", 'secreté', '[secret]', "'secret\tone'", "''"):
+            with self.assertRaises(mate.SettingsError, msg=token) as e:
+                self.bosun(f'bosun_url: {BOSUN}', f'bosun_token: {token}')
+            self.assertIn('bosun_token: ', str(e.exception))
+            self.assertNotIn('secret', str(e.exception))
         with self.assertRaises(mate.SettingsError) as e:
-            mate.read_settings(self.path)
-        self.assertNotIn(TOPIC, str(e.exception))
-        self.write(f'ntfy_topic: &{TOPIC}\n')
-        with self.assertRaises(mate.SettingsError) as e:
-            mate.read_settings(self.path)
-        self.assertNotIn(TOPIC, str(e.exception))
+            self.bosun(f'bosun_url: {BOSUN}', 'bosun_token: &secret')
+        self.assertNotIn('secret', str(e.exception))
+
+    def test_an_address_without_a_token_is_still_read(self):
+        s = self.bosun(f'bosun_url: {BOSUN}')
+        self.assertEqual((s['bosun_url'], s['bosun_token']), (BOSUN, None))
+
+    def test_the_old_keys_are_read_over_whatever_their_values(self):
+        self.assertEqual(len(mate.OLD_KEYS), 2)
+        for old in mate.OLD_KEYS:
+            for value in ('one', ' one', ' [a, b]', ' &x y', ' {a: b}', " 'open", '', ' # nothing', '\n  - a\n- b: c',
+                          '\n  a: b\n\tc: d', ' |\n  text', f' a\n{old}: b'):
+                s = self.bosun(f'{old}:{value}', f'bosun_url: {BOSUN}')
+                self.assertNotIn(old, s)
+                self.assertEqual(s['bosun_url'], BOSUN, repr(value))
 
 
 class Where(unittest.TestCase):
@@ -123,7 +160,7 @@ class Where(unittest.TestCase):
         try:
             r = w.run('status')
             self.assertEqual(r.returncode, 2)
-            self.assertIn('line 14', r.stderr)
+            self.assertIn('line 15', r.stderr)
         finally:
             w.close()
 
