@@ -21,7 +21,7 @@ The token of Bosun, which the pushes go through, is a secret. Never print it, ne
 ## The commands
 
 - `mate start [-d] [--every <minutes>] [--autonomy <level>] [<issue>…]`: the person starts the watch. It opens the tmux window `mate`, starts you there, and types "Read <brief> and run it.". The watcher runs beside you.
-- `mate status`: running or not, since when, the last change, the autonomy, and what is left for the person.
+- `mate status`: running or not, since when, the last change, the autonomy, and what is left for the person. Where `mate` says that settings are no longer used, tell the person and put it in the report: it is said once.
 - `mate check`: look now; the changes are typed into your window.
 - `mate notify "<title>" "<message>" "<url>"`: one push to the person's phone, through Bosun. The title and the message are one line each, cut at 120 and 500 characters; the url is an `https` address. Where it ends with 1, nobody was told, and it says why: put that in the report.
 - `mate stop`: ends the watcher, sends you `/exit` and closes the window. Write your report before.
