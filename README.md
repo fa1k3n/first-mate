@@ -48,9 +48,13 @@ autonomy: recommend           # watch, recommend (the default) or act
 tmux_session: mate            # the tmux session the window mate opens in (mate by default)
 workdir: ~/projects/repo      # the folder the window opens in; by default the one mate start is run in
 start_wait: 15                # seconds the agent is given to start before the brief is typed
-ntfy_server: https://ntfy.sh  # optional
-ntfy_topic: example-topic     # optional; a secret, never printed
+bosun_url: https://bosun.example   # optional; the Bosun that pushes go through, an http or https address
+bosun_token: example-token    # optional; that Bosun's token, a secret, never printed
 ```
+
+The pushes go through Bosun (fa1k3n/bosun) to the browsers that have its notifications turned on. `bosun_url` is the address of its page, as this machine reaches it, and `bosun_token` the token its page asks for, with no quote, backslash or space. That token is also what acts on Bosun, so keep the file to yourself: `chmod 600 ~/.config/first-mate/config.yml`. With `http` the token and the words cross the network as they are, so use that only on a network you trust. With no `bosun_url` nothing is pushed, and the rest works as before; with no `bosun_token` a push is refused and says so.
+
+The old keys `ntfy_server` and `ntfy_topic` are no longer used: a file that has them is read, and `mate` says so once.
 
 The levels of autonomy:
 
@@ -66,21 +70,21 @@ At every level, never: merging, signing, accepting a plan, deleting, changing a 
 - `mate stop`: ends the watcher, sends `/exit` to the agent and closes the window.
 - `mate status`: running or not, since when, the autonomy, the last change, and what is left for you: the open `[decide]` questions and the pull requests ready.
 - `mate check`: looks now, and types the changes into the window.
-- `mate notify <title> <message> <url>`: one push through ntfy, for the agent.
+- `mate notify <title> <message> <url>`: one push through Bosun, for the agent. The title and the message are made one line each and cut to 120 and 500 characters, with a `…`; the url must be an `https` address. It ends with 1, and says why, where no browser took it: no Bosun or no token is set, Bosun does not answer or refuses it, or no browser has notifications turned on.
 - `mate enable` and `mate disable`: whether it starts at boot (below). `mate status` says which.
 
 Exit status: 0 done or running, 1 refused or not running, 2 used wrongly or not set up.
 
-The watcher looks with `gh` at the open pull requests of each repository (draft, conflicts, checks, the bot's approval), the issues awaited, the issues opened since the start, and the bot's `[decide]` comments with the person's answers after them. The first look says only what needs acting on; later ones say what changed. Each change is typed into the window as one line, `[mate] <what changed>`. Where the window is not there, nothing is typed and the change waits for it. Where a topic is set, a pull request that becomes ready, and the window gone, are pushed to the phone.
+The watcher looks with `gh` at the open pull requests of each repository (draft, conflicts, checks, the bot's approval), the issues awaited, the issues opened since the start, and the bot's `[decide]` comments with the person's answers after them. The first look says only what needs acting on; later ones say what changed. Each change is typed into the window as one line, `[mate] <what changed>`. Where the window is not there, nothing is typed and the change waits for it. Where a Bosun is set, a pull request that becomes ready, and the window gone, are pushed to the phone.
 
-The state is one file, `~/.local/state/first-mate/state.json` (or under `$XDG_STATE_HOME`): on or off, since when, the issues awaited, the autonomy, the watcher's process, and what the last look saw. Beside it, `folder` holds the folder of the window, for the start at boot.
+The state is one file, `~/.local/state/first-mate/state.json` (or under `$XDG_STATE_HOME`): on or off, since when, the issues awaited, the autonomy, the watcher's process, and what the last look saw. Beside it, `folder` holds the folder of the window, for the start at boot, and `old-keys` says that the old keys were told of.
 
 ## At boot
 
 On a machine with no Bosun (on one with it, it can run as a long-running job of Bosun's instead), `mate enable` has systemd start it at boot, as it last ran:
 
 - `first-mate.service` runs `mate start --resume`. Where the watch is on, that goes on with its issues, autonomy, interval and since; where the window `mate` is gone, it opens it, in `workdir:` or the folder of that `mate start`, starts the agent and types the brief, and where it is there it only watches. Where the agent does not start, it ends with 1, a failure that systemd restarts. After `mate stop` (the watch off), it starts nothing. A signal ends the watcher but not the watch (exit 143), so a shutdown is not a `mate stop`; a watcher killed by anything but systemd is restarted (`Restart=on-failure`, 5 starts in 10 minutes).
-- Where the restarts are spent, `OnFailure=` runs `first-mate-stopped.service`: one push, naming the host, since when it ran and the last lines of its log, `~/.local/state/first-mate/log`. Where the window `mate` is gone, the watcher pushes the same.
+- Where the restarts are spent, `OnFailure=` runs `first-mate-stopped.service`: one push, naming the host, since when it ran and the last lines of its log, `~/.local/state/first-mate/log`, the newest first. Where the window `mate` is gone, the watcher pushes the same.
 - `first-mate-check.timer` looks every 2 minutes: where no check was tried for three intervals while the watch is on, it pushes once for those missed checks, ends the watcher that hangs (the unit's, or one of `mate start -d`) and restarts the service. A Mate that hangs is caught as well as one that ends.
 - Where another watcher holds the watch (one of `mate start` run by hand), `mate start --resume` leaves it and ends with 0. A failed push is sent again at the next pass; a unit that fails again with no check made between sends nothing more.
 
